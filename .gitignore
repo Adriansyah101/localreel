@@ -1,0 +1,9 @@
+# Whitelist: collection data (videos, .thumbnails, Artist-main, daftar_video.xlsx,
+# localreel-active.html, _backup_asli, release/) and binaries never enter the repository.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/localreel.html
+!/src/
+.thumbnails/
