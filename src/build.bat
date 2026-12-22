@@ -1,8 +1,12 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-rem MSVC (/O1 /MT): a clang + static libc++ (MinGW) build exceeds the 500 KB budget.
-where cl >nul 2>&1 && goto :build
+where cl >nul 2>&1
+if errorlevel 1 goto :findvs
+cl 2>&1 | findstr /i /c:"x64" >nul
+if not errorlevel 1 goto :build
+
+:findvs
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 if not exist "%VSWHERE%" goto :nomsvc
 set "VSDIR="
@@ -14,10 +18,11 @@ if errorlevel 1 goto :nomsvc
 :build
 set "OBJ=%TEMP%\localreel-build"
 if not exist "%OBJ%" mkdir "%OBJ%"
+if errorlevel 1 goto :fail
 rc /nologo /fo "%OBJ%\localreel.res" localreel.rc
 if errorlevel 1 goto :fail
 cl /nologo /std:c++20 /O1 /MT /EHsc /W4 /WX /utf-8 /permissive- /Gy /Gw /GL ^
-  main.cpp util.cpp xlsx.cpp stealth.cpp catalog.cpp server.cpp os_win.cpp gui_win.cpp "%OBJ%\localreel.res" ^
+  main.cpp util.cpp xlsx.cpp stealth.cpp catalog.cpp subtitle.cpp server.cpp update.cpp os_win.cpp gui_win.cpp "%OBJ%\localreel.res" ^
   /Fo"%OBJ%\\" /Fe"..\localreel.exe" ^
   /link /LTCG /OPT:REF /OPT:ICF ws2_32.lib iphlpapi.lib ole32.lib oleaut32.lib shell32.lib ^
   user32.lib gdi32.lib comctl32.lib dwmapi.lib uxtheme.lib ^

@@ -26,14 +26,12 @@ std::size_t depth(const std::string& rel) {
   return std::size_t(std::count(rel.begin(), rel.end(), '/'));
 }
 
-// Children before parents, so a folder rename never invalidates a path still queued.
 void sort_deepest_first(std::vector<std::string>& rels) {
   std::sort(rels.begin(), rels.end(), [](const std::string& a, const std::string& b) {
     return depth(a) != depth(b) ? depth(a) > depth(b) : a > b;
   });
 }
 
-// Rebuilds rel one segment at a time; swap(prefix, isLast) returns the replacement segment or nullptr.
 template <class Swap>
 std::string map_segments(std::string_view rel, Swap swap) {
   std::string out, prefix;
@@ -85,7 +83,6 @@ void put_files(Manifest& m, const Json& obj) {
         !is_hex16(fe.thumbHash))
       throw std::runtime_error("manifest.json has an invalid files entry: " + key);
     if (fe.origExt.empty()) fe.origExt = ext_lower(fe.origName);
-    // Older versions stored Artist-main images in files as <16-hex><orig ext>; they are re-disguised to .bin on scan.
     if (fe.mime.compare(0, 6, "image/") == 0 && in_artist_tree(fe.origRelPath)) {
       m.artistFiles[key] = ArtistEntry{fe.origName, fe.origExt, fe.origRelPath, fe.mime};
       m.migrated = true;
@@ -105,21 +102,44 @@ void put_artist_files(Manifest& m, const Json& obj) {
   }
 }
 
+bool contains(const std::vector<std::string>& sorted, const std::string& rel) {
+  return std::binary_search(sorted.begin(), sorted.end(), rel);
+}
+
 template <class Entry>
-bool rekey(std::map<std::string, Entry>& entries, const std::map<std::string, std::string>& byName) {
+bool rekey(std::map<std::string, Entry>& entries, const std::vector<std::string>& rels, std::size_t& missing) {
+  std::multimap<std::string, std::string> unclaimed;
+  for (const auto& rel : rels)
+    if (!entries.count(rel)) unclaimed.emplace(base_rel(rel), rel);
   std::map<std::string, Entry> out;
   bool changed = false;
   for (auto& [key, e] : entries) {
-    auto it = byName.find(base_rel(key));
-    if (it == byName.end()) {
-      changed = true;
-      continue;
+    std::string to = key;
+    if (!contains(rels, key)) {
+      auto it = unclaimed.find(base_rel(key));
+      if (it == unclaimed.end()) {
+        missing++;
+      } else {
+        to = it->second;
+        unclaimed.erase(it);
+        changed = true;
+      }
     }
-    if (it->second != key) changed = true;
-    out.emplace(it->second, std::move(e));
+    out.emplace(std::move(to), std::move(e));
   }
   entries = std::move(out);
   return changed;
+}
+
+void warn_missing(const Manifest& m) {
+  if (m.missingFiles + m.missingFolders > 0)
+    warn(std::to_string(m.missingFiles) + " disguised files and " + std::to_string(m.missingFolders) +
+         " folders in manifest.json were not found; their original names are kept.");
+}
+
+bool os_folder(const std::string& rel) {
+  std::string top = rel.substr(0, rel.find('/'));
+  return ieq(top, "System Volume Information") || ieq(top, "$RECYCLE.BIN") || top == "lost+found";
 }
 
 }
@@ -139,17 +159,26 @@ Tree collect_tree(const fs::path& root) {
         continue;
       }
       t.dirs.push_back(rel);
+      if (e.symlink_status(ec2).type() != fs::file_type::directory) continue;
+      std::error_code denied;
+      fs::directory_iterator probe(e.path(), denied);
+      if (denied && !os_folder(rel)) {
+        warn("Folder not readable: " + rel + " (" + denied.message() + ")");
+        t.complete = false;
+      }
     } else if (e.is_regular_file(ec2)) {
       t.files.push_back(rel);
     }
   }
-  if (ec) warn("Folder scan stopped early: " + ec.message());
+  if (ec) {
+    warn("Folder scan stopped early: " + ec.message());
+    t.complete = false;
+  }
   std::sort(t.files.begin(), t.files.end());
   std::sort(t.dirs.begin(), t.dirs.end());
   return t;
 }
 
-// An invalid entry aborts: rewriting a damaged manifest would erase the only record of the original names.
 Manifest read_manifest(const fs::path& root) {
   Manifest m;
   fs::path p = manifest_path(root);
@@ -173,7 +202,6 @@ Manifest read_manifest(const fs::path& root) {
     if (isObj(files)) put_files(m, *files);
     if (isObj(artistFiles)) put_artist_files(m, *artistFiles);
   } else if (!j.o.empty()) {
-    // Old batch format: flat stealthRelPath -> file entry, rewritten in the new format.
     put_files(m, j);
     m.migrated = true;
     std::printf("[INFO] Old-format manifest.json (%zu files) migrated to the folders/files format.\n", m.files.size());
@@ -183,8 +211,13 @@ Manifest read_manifest(const fs::path& root) {
 
 void write_manifest(const fs::path& root, const Manifest& m) {
   fs::path p = manifest_path(root);
+  std::error_code ec;
+  if (fs::exists(p, ec)) {
+    fs::path bak = p;
+    bak += ".bak";
+    write_atomic(bak, read_file(p));
+  }
   if (m.folders.empty() && m.files.empty() && m.artistFiles.empty()) {
-    std::error_code ec;
     fs::remove(p, ec);
     return;
   }
@@ -227,20 +260,11 @@ void write_manifest(const fs::path& root, const Manifest& m) {
   write_atomic(p, o);
 }
 
-// Disguised names are unique per original path, so entries match by name and follow moved items.
 bool sync_manifest(const Tree& t, Manifest& m) {
-  std::map<std::string, std::string> fileByName, dirByName;
-  for (const auto& rel : t.files) {
-    std::string n = base_rel(rel);
-    if (valid_key(n, true)) fileByName.emplace(n, rel);
-  }
-  for (const auto& rel : t.dirs) {
-    std::string n = base_rel(rel);
-    if (is_hex16(n)) dirByName.emplace(n, rel);
-  }
-  bool a = rekey(m.folders, dirByName);
-  bool b = rekey(m.files, fileByName);
-  bool c = rekey(m.artistFiles, fileByName);
+  m.missingFiles = m.missingFolders = 0;
+  bool a = rekey(m.folders, t.dirs, m.missingFolders);
+  bool b = rekey(m.files, t.files, m.missingFiles);
+  bool c = rekey(m.artistFiles, t.files, m.missingFiles);
   return a || b || c;
 }
 
@@ -282,7 +306,6 @@ std::string disguise_list(unsigned opts) {
   return out.empty() ? "none" : out;
 }
 
-// Kept apart from manifest.json because the manifest is deleted once every name is restored.
 unsigned read_disguise_options(const fs::path& root) {
   fs::path p = options_path(root);
   std::error_code ec;
@@ -330,7 +353,6 @@ void write_disguise_options(const fs::path& root, unsigned opts) {
   write_options(root, opts, read_server_token(root));
 }
 
-// Persisted so phone bookmarks keep working; deleting "token" from options.json issues a new one.
 std::string server_token(const fs::path& root) {
   std::string t = read_server_token(root);
   if (!t.empty()) return t;
@@ -341,10 +363,14 @@ std::string server_token(const fs::path& root) {
   return t;
 }
 
-// Options only pick new targets; entries already disguised stay recorded and disguised until restore.
 void disguise(const fs::path& root, Manifest& m, unsigned opts) {
   Tree t = collect_tree(root);
   bool changed = sync_manifest(t, m) || m.migrated;
+  if (!t.complete) {
+    warn("Disguising skipped and manifest.json left unchanged, because the folder scan is incomplete.");
+    return;
+  }
+  warn_missing(m);
   struct Plan {
     std::string from, to;
     bool image;
@@ -374,7 +400,7 @@ void disguise(const fs::path& root, Manifest& m, unsigned opts) {
   }
   std::vector<std::string> legacy;
   for (const auto& kv : m.artistFiles)
-    if (ext_lower(kv.first) != STEALTH_EXT) legacy.push_back(kv.first);
+    if (ext_lower(kv.first) != STEALTH_EXT && contains(t.files, kv.first)) legacy.push_back(kv.first);
   for (const auto& key : legacy) {
     std::string dest = key.substr(0, key.find_last_of('.')) + STEALTH_EXT;
     std::error_code ec;
@@ -405,7 +431,6 @@ void disguise(const fs::path& root, Manifest& m, unsigned opts) {
     newFolders[d] = FolderEntry{base_rel(d), origD};
   }
 
-  // Manifest keys use the final paths after every folder rename.
   auto remap = [&](const std::string& rel) {
     return map_segments(rel, [&](const std::string& prefix, bool) -> const std::string* {
       auto it = renamed.find(prefix);
@@ -427,7 +452,6 @@ void disguise(const fs::path& root, Manifest& m, unsigned opts) {
   if (!filePlans.empty() || !renamed.empty()) changed = true;
   if (!changed) return;
 
-  // Manifest first: a crash before the renames leaves orphan entries, never unrecorded disguised names.
   write_manifest(root, m);
   if (filePlans.empty() && renamed.empty()) return;
 
@@ -448,7 +472,7 @@ void disguise(const fs::path& root, Manifest& m, unsigned opts) {
     else okDirs++;
   }
   Tree after = collect_tree(root);
-  if (sync_manifest(after, m)) write_manifest(root, m);
+  if (after.complete && sync_manifest(after, m)) write_manifest(root, m);
   std::printf("[INFO] Disguised: %zu media files and %zu %s images as <hash>%s, %zu folders as <hash>.\n", okFiles,
               okImages, ARTIST_DIR, STEALTH_EXT, okDirs);
 }
@@ -456,11 +480,17 @@ void disguise(const fs::path& root, Manifest& m, unsigned opts) {
 void restore(const fs::path& root, Manifest& m) {
   Tree t = collect_tree(root);
   bool changed = sync_manifest(t, m) || m.migrated;
+  if (!t.complete) {
+    warn("Restore skipped and manifest.json left unchanged, because the folder scan is incomplete.");
+    return;
+  }
+  warn_missing(m);
   std::size_t okFiles = 0, okDirs = 0;
   auto restore_one = [&](const std::string& key, const std::string& origName) {
     fs::path src = root / u8p(key);
     fs::path dst = src.parent_path() / u8p(origName);
     std::error_code ec;
+    if (!fs::exists(src, ec)) return false;
     if (fs::exists(dst, ec)) {
       warn("Restore skipped, target name already exists: " + join_rel(parent_rel(key), origName));
       return false;
@@ -494,10 +524,10 @@ void restore(const fs::path& root, Manifest& m) {
   }
   if (okFiles || okDirs) {
     Tree after = collect_tree(root);
-    sync_manifest(after, m);
+    if (after.complete) sync_manifest(after, m);
     changed = true;
   }
   if (changed) write_manifest(root, m);
   std::printf("[INFO] Restore: %zu files and %zu folders back to original names; %zu files and %zu folders still disguised.\n",
-              okFiles, okDirs, m.files.size() + m.artistFiles.size(), m.folders.size());
+              okFiles, okDirs, m.files.size() + m.artistFiles.size() - m.missingFiles, m.folders.size() - m.missingFolders);
 }

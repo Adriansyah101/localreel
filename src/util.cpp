@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -38,7 +39,6 @@ std::string ext_lower(std::string_view name) {
   return lower_ascii(std::string(name.substr(dot)));
 }
 
-// Explicit types: the Windows registry can map extensions wrongly.
 const MediaType MEDIA_TYPES[] = {
     {".webm", "video/webm", D_WEBM},          {".mp4", "video/mp4", D_MP4},
     {".mkv", "video/x-matroska", D_OTHER_VIDEO}, {".avi", "video/x-msvideo", D_OTHER_VIDEO},
@@ -98,14 +98,12 @@ static std::uint32_t decode_at(std::string_view s, std::size_t i, std::size_t& l
   return cp;
 }
 
-// Unicode whitespace trimmed by .NET String.Trim().
 static bool is_trim_space(std::uint32_t cp) {
   return cp == ' ' || (cp >= 0x09 && cp <= 0x0D) || cp == 0x85 || cp == 0xA0 || cp == 0x1680 ||
          (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F ||
          cp == 0x205F || cp == 0x3000;
 }
 
-// Each run of control/line-separator characters becomes one space, then Trim.
 std::string clean_inline(std::string_view s) {
   std::string out;
   bool inRun = false;
@@ -139,7 +137,6 @@ std::string clean_inline(std::string_view s) {
   return out.substr(b, e - b);
 }
 
-// Shortest round-trip form like .NET ToString('R'), never exponent notation: ffmpeg -ss rejects "1e+01".
 std::string fmt_double(double v) {
   if (v == 0) return "0";
   char buf[512];
@@ -170,30 +167,28 @@ bool parse_double(std::string_view s, double& out) {
   return true;
 }
 
-std::string sha256_hex16(std::string_view msg) {
-  static const std::uint32_t K[64] = {
-      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
-  std::uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-  std::string data(msg);
-  std::uint64_t bits = std::uint64_t(msg.size()) * 8;
-  data += static_cast<char>(0x80u);
-  while (data.size() % 64 != 56) data += char(0);
-  for (int i = 7; i >= 0; i--) data += char((bits >> (i * 8)) & 0xFF);
-  auto rotr = [](std::uint32_t x, int n) { return (x >> n) | (x << (32 - n)); };
-  for (std::size_t off = 0; off < data.size(); off += 64) {
+namespace {
+
+struct Sha256 {
+  std::uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+  unsigned char buf[64];
+  std::size_t used = 0;
+  std::uint64_t total = 0;
+
+  void block(const unsigned char* p) {
+    static const std::uint32_t K[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+    auto rotr = [](std::uint32_t x, int n) { return (x >> n) | (x << (32 - n)); };
     std::uint32_t w[64];
-    for (int i = 0; i < 16; i++) {
-      const unsigned char* p = reinterpret_cast<const unsigned char*>(data.data() + off + i * 4);
-      w[i] = (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) | (std::uint32_t(p[2]) << 8) | p[3];
-    }
+    for (int i = 0; i < 16; i++)
+      w[i] = (std::uint32_t(p[i * 4]) << 24) | (std::uint32_t(p[i * 4 + 1]) << 16) | (std::uint32_t(p[i * 4 + 2]) << 8) | p[i * 4 + 3];
     for (int i = 16; i < 64; i++) {
       std::uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
       std::uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
@@ -207,11 +202,57 @@ std::string sha256_hex16(std::string_view msg) {
     }
     h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += k;
   }
-  static const char* hex = "0123456789abcdef";
-  std::string out;
-  for (int i = 0; i < 2; i++)
-    for (int sh = 28; sh >= 0; sh -= 4) out += hex[(h[i] >> sh) & 0xF];
-  return out;
+
+  void update(const char* data, std::size_t len) {
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(data);
+    total += len;
+    if (used) {
+      std::size_t take = std::min(len, sizeof buf - used);
+      std::memcpy(buf + used, p, take);
+      used += take;
+      p += take;
+      len -= take;
+      if (used < sizeof buf) return;
+      block(buf);
+      used = 0;
+    }
+    for (; len >= 64; p += 64, len -= 64) block(p);
+    std::memcpy(buf, p, len);
+    used = len;
+  }
+
+  std::string hex(int words) {
+    std::uint64_t bits = total * 8;
+    char pad[72] = {char(0x80u)};
+    std::size_t padLen = (used < 56 ? 56 : 120) - used;
+    for (int i = 0; i < 8; i++) pad[padLen + std::size_t(i)] = char((bits >> ((7 - i) * 8)) & 0xFF);
+    update(pad, padLen + 8);
+    static const char* digits = "0123456789abcdef";
+    std::string out;
+    for (int i = 0; i < words; i++)
+      for (int sh = 28; sh >= 0; sh -= 4) out += digits[(h[i] >> sh) & 0xF];
+    return out;
+  }
+};
+
+}
+
+std::string sha256_hex16(std::string_view msg) {
+  Sha256 s;
+  s.update(msg.data(), msg.size());
+  return s.hex(2);
+}
+
+std::string sha256_file_hex(const fs::path& p) {
+  std::FILE* f = os::open_read(p);
+  if (!f) return {};
+  Sha256 s;
+  std::vector<char> buf(1u << 20);
+  std::size_t n;
+  while ((n = std::fread(buf.data(), 1, buf.size(), f)) > 0) s.update(buf.data(), n);
+  bool bad = std::ferror(f) != 0;
+  std::fclose(f);
+  return bad ? std::string() : s.hex(8);
 }
 
 std::string read_file(const fs::path& p) {
@@ -232,7 +273,7 @@ void write_atomic(const fs::path& p, const std::string& data) {
   fs::path part = p;
   part += ".part";
   std::FILE* f = os::open_write(part);
-  bool ok = f && std::fwrite(data.data(), 1, data.size(), f) == data.size();
+  bool ok = f && std::fwrite(data.data(), 1, data.size(), f) == data.size() && os::flush_to_disk(f);
   if (f && std::fclose(f) != 0) ok = false;
   if (!ok) throw std::runtime_error("cannot write " + u8s(part));
   fs::rename(part, p);
@@ -374,7 +415,6 @@ struct JsonParser {
       ok = str(v.s);
     } else if (t.compare(i, 4, "true") == 0) {
       v.kind = Json::Bool;
-      v.b = true;
       i += 4;
     } else if (t.compare(i, 5, "false") == 0) {
       v.kind = Json::Bool;
@@ -402,7 +442,6 @@ bool json_parse(std::string_view text, Json& out) {
   return p.i == text.size();
 }
 
-// Also safe inside <script>: < > & and U+2028/U+2029 are escaped.
 void json_str(std::string& out, std::string_view s) {
   static const char* hex = "0123456789abcdef";
   out += '"';

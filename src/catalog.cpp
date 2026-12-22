@@ -21,7 +21,6 @@ std::uintmax_t file_size_or0(const fs::path& p) {
   return ec ? 0 : n;
 }
 
-// A non-empty .dat can still be a truncated or foreign file; only a RIFF/WEBP header counts as a thumbnail.
 bool webp_ok(const fs::path& p) {
   std::FILE* f = os::open_read(p);
   if (!f) return false;
@@ -108,7 +107,6 @@ struct Key {
   double t, y;
 };
 
-// -noaccurate_seek + -copyts yield the keyframe <= t with its real pts (merged by pts); -threads 1 since all inputs decode at once.
 std::vector<Key> keyframe_samples(const Tools& tl, const fs::path& video, const std::vector<double>& times) {
   std::vector<std::string> args{u8s(tl.ffmpeg), "-hide_banner", "-nostats"};
   std::string graph, labels;
@@ -122,7 +120,6 @@ std::vector<Key> keyframe_samples(const Tools& tl, const fs::path& video, const 
   args.insert(args.end(), {"-copyts", "-filter_complex", graph, "-an", "-sn", "-dn", "-f", "null", "-"});
   std::string out = os::run(args, os::Capture::All).out;
 
-  // pts and YAVG lines are paired per metadata filter instance (the @ address), not by line order.
   constexpr std::string_view YAVG = "lavfi.signalstats.YAVG=";
   std::map<double, double> byPts;
   std::map<std::string, std::string> pending;
@@ -157,7 +154,6 @@ std::vector<Key> keyframe_samples(const Tools& tl, const fs::path& video, const 
   return keys;
 }
 
-// Bright keyframe nearest the segment center, else the brightest, else (GOP longer than the segment) an accurate seek.
 double select_segment_time(const std::vector<Key>& keys, double segStart, double segEnd) {
   double center = (segStart + segEnd) / 2.0;
   const Key* bright = nullptr;
@@ -176,7 +172,6 @@ bool sheet_ok(const fs::path& p) {
   return file_size_or0(p) > 100;
 }
 
-// Cell 0 = cover (from 15%-85% of the safe range), cells 1..15 = moments; the HTML maps moment i to cell i.
 bool build_sprite(const Tools& tl, const fs::path& video, const fs::path& datPath, double durSec,
                   const std::string& hash, std::vector<double>& times) {
   double effDur = std::isfinite(durSec) && durSec > 1.0 ? durSec : 30.0;
@@ -200,7 +195,6 @@ bool build_sprite(const Tools& tl, const fs::path& video, const fs::path& datPat
                           "pad=480:270:(ow-iw)/2:(oh-ih)/2:color=black,format=rgb24,setsar=1";
   const std::vector<std::string> webp{"-an", "-sn", "-dn", "-frames:v", "1", "-c:v", "libwebp", "-q:v", "75",
                                       "-compression_level", "6", "-f", "webp"};
-  // .part next to .dat keeps the rename atomic on any volume; -f webp because ffmpeg cannot pick a muxer from .part.
   fs::path sheet = datPath;
   sheet += ".part";
 
@@ -220,7 +214,6 @@ bool build_sprite(const Tools& tl, const fs::path& video, const fs::path& datPat
 
   bool ok = sheet_ok(sheet);
   if (!ok) {
-    // Per-moment seeks failed (damaged/truncated file): fill all 16 cells with one frame at 45% of the duration.
     double mid = std::round(effDur * 0.45 * 100.0) / 100.0;
     std::vector<std::string> fb{u8s(tl.ffmpeg), "-hide_banner", "-loglevel", "error", "-y", "-ss", fmt_double(mid),
                                 "-i", u8s(video), "-vf", fit + ",trim=end_frame=1,loop=loop=15:size=1:start=0,tile=4x4"};
@@ -252,13 +245,19 @@ void remove_parts(const fs::path& thumbDir) {
   }
 }
 
-// Leftover names of older sprite formats: <hash>.dat, <hash>_p.dat, <hash>_p2.dat, <hash>_rNN.dat.
 std::string dat_owner(const std::string& name) {
   if (name.size() < 20 || !is_hex16(name.substr(0, 16)) || name.compare(name.size() - 4, 4, ".dat") != 0) return {};
   std::string mid = name.substr(16, name.size() - 20);
   bool ok = mid.empty() || mid == "_p" || mid == "_p2" ||
             (mid.size() == 4 && mid[0] == '_' && mid[1] == 'r' && std::isdigit((unsigned char)mid[2]) && std::isdigit((unsigned char)mid[3]));
   return ok ? name.substr(0, 16) : std::string();
+}
+
+std::string track_owner(std::string name) {
+  if (name.ends_with(".skip")) name.replace(name.size() - 5, 5, ".vtt");
+  std::string hash, code;
+  sub_track_name(name, hash, code);
+  return hash;
 }
 
 std::vector<CatalogItem> load_catalog(const fs::path& root, std::string& excelFound) {
@@ -291,7 +290,7 @@ std::vector<CatalogItem> load_catalog(const fs::path& root, std::string& excelFo
         it.title = e.str("Judul");
         it.origTitle = e.str("Judul Asli");
         it.artist = e.str("Artis");
-        if (!ieq(it.folder, "Total video")) items.push_back(std::move(it));
+        items.push_back(std::move(it));
       }
       std::printf("[INFO] Catalog loaded from cache (%zu titles).\n", items.size());
       return items;
@@ -332,10 +331,21 @@ struct Video {
 
 }
 
-void generate_catalog(const fs::path& root, const Manifest& m) {
+bool is_video_file(const Manifest& m, const std::string& rel) {
+  if (auto it = m.files.find(rel); it != m.files.end())
+    return it->second.mime.empty() || it->second.mime.compare(0, 6, "video/") == 0;
+  if (m.artistFiles.count(rel)) return false;
+  const MediaType* mt = media_type(ext_lower(rel));
+  return mt && (mt->opt & D_VIDEO);
+}
+
+void generate_catalog(const fs::path& root, const Manifest& m, bool cleanUp) {
   fs::path thumbDir = root / THUMB_DIR;
   fs::create_directories(thumbDir);
-  remove_parts(thumbDir);
+  if (cleanUp) {
+    remove_parts(thumbDir);
+    remove_sub_temp(thumbDir);
+  }
 
   std::string excelFound;
   std::vector<CatalogItem> catalog = load_catalog(root, excelFound);
@@ -343,19 +353,18 @@ void generate_catalog(const fs::path& root, const Manifest& m) {
   Tools tl{os::find_program(root, "ffmpeg"), os::find_program(root, "ffprobe")};
   std::printf("[INFO] FFmpeg: %s\n", tl.ffmpeg.empty() ? "not found" : "available");
 
-  // Type comes from the original name: a disguised .bin can be video, audio (not cataloged) or an Artist-main image.
   struct Artist {
     std::string origRel, name, rel;
   };
   std::vector<Artist> artists;
   Tree tree = collect_tree(root);
   std::vector<Video> videos;
+  std::set<std::string> unregistered;
   for (const auto& rel : tree.files) {
     Video v;
     auto it = m.files.find(rel);
     auto ia = m.artistFiles.find(rel);
-    bool registered = it != m.files.end();
-    if (registered) {
+    if (it != m.files.end()) {
       v.origRel = it->second.origRelPath;
       v.name = it->second.origName;
       v.mime = it->second.mime;
@@ -367,14 +376,14 @@ void generate_catalog(const fs::path& root, const Manifest& m) {
       v.origRel = orig_rel(m, rel, false);
       v.name = rel.substr(rel.find_last_of('/') + 1);
       v.hash = sha256_hex16(v.origRel);
+      if (ext_lower(v.name) == STEALTH_EXT) unregistered.insert(v.name.substr(0, 16));
     }
     const MediaType* mt = media_type(ext_lower(v.name));
     if (mt && mt->opt == D_ARTIST && in_artist_tree(v.origRel)) {
       artists.push_back({v.origRel, clean_inline(u8s(u8p(v.name).stem())), rel});
       continue;
     }
-    bool video = registered ? v.mime.empty() || v.mime.compare(0, 6, "video/") == 0 : mt && (mt->opt & D_VIDEO);
-    if (!video) continue;
+    if (!is_video_file(m, rel)) continue;
     v.rel = rel;
     v.folder = orig_folder_label(root, m, rel);
     v.size = file_size_or0(root / u8p(rel));
@@ -388,6 +397,19 @@ void generate_catalog(const fs::path& root, const Manifest& m) {
     return la != lb ? la < lb : a.name < b.name;
   });
   std::printf("[INFO] Found %zu video files.\n", videos.size());
+
+  std::map<std::string, std::vector<std::string>> subs;
+  {
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(thumbDir, ec)) {
+      std::string hash, code;
+      if (sub_track_name(u8s(e.path().filename()), hash, code)) subs[hash].push_back(code);
+    }
+    for (auto& [h, codes] : subs)
+      std::sort(codes.begin(), codes.end(), [](const std::string& a, const std::string& b) {
+        return (a == "orig") != (b == "orig") ? a == "orig" : a < b;
+      });
+  }
 
   fs::path indexPath = thumbDir / "index.json";
   std::map<std::string, IndexEntry> index = read_index(indexPath);
@@ -452,13 +474,19 @@ void generate_catalog(const fs::path& root, const Manifest& m) {
     json_str(files, hasDat ? std::string(THUMB_DIR) + "/" + v.hash + ".dat" : std::string());
     files += std::string(",\"sprite\":") + (isSprite ? "true" : "false") + ",\"times\":[";
     for (std::size_t i = 0; i < times.size(); i++) files += (i ? "," : "") + fmt_double(times[i]);
-    files += "],\"duration\":" + std::to_string((long long)std::floor(durSec)) + "}";
+    files += "],\"duration\":" + std::to_string((long long)std::floor(durSec)) + ",\"subs\":[";
+    if (auto is = subs.find(v.hash); is != subs.end())
+      for (std::size_t i = 0; i < is->second.size(); i++) {
+        if (i) files += ',';
+        json_str(files, std::string(THUMB_DIR) + "/" + v.hash + "." + is->second[i] + ".vtt");
+      }
+    files += "]}";
   }
-  remove_parts(thumbDir);
+  if (cleanUp) remove_parts(thumbDir);
 
   std::error_code ec;
   if (!videos.empty()) {
-    std::size_t orphanFiles = 0, orphanKeys = 0;
+    std::size_t orphanFiles = 0, orphanKeys = 0, orphanTracks = 0;
     for (const auto& e : fs::directory_iterator(thumbDir, ec)) {
       std::string owner = dat_owner(u8s(e.path().filename()));
       if (owner.empty() || live.count(owner)) continue;
@@ -466,6 +494,14 @@ void generate_catalog(const fs::path& root, const Manifest& m) {
       if (fs::remove(e.path(), ec2)) {
         orphanFiles++;
         indexDirty = true;
+      }
+    }
+    if (cleanUp && tree.complete) {
+      for (const auto& e : fs::directory_iterator(thumbDir, ec)) {
+        std::string owner = track_owner(u8s(e.path().filename()));
+        if (owner.empty() || live.count(owner) || unregistered.count(owner)) continue;
+        std::error_code ec2;
+        if (fs::remove(e.path(), ec2)) orphanTracks++;
       }
     }
     for (auto it = index.begin(); it != index.end();) {
@@ -477,7 +513,8 @@ void generate_catalog(const fs::path& root, const Manifest& m) {
       orphanKeys++;
       indexDirty = true;
     }
-    std::printf("[INFO] Orphan cache removed: %zu .dat files, %zu index.json entries.\n", orphanFiles, orphanKeys);
+    std::printf("[INFO] Orphan cache removed: %zu .dat files, %zu index.json entries, %zu subtitle files.\n", orphanFiles, orphanKeys,
+                orphanTracks);
   } else {
     std::printf("[INFO] Cache cleanup skipped because no videos were found.\n");
   }
@@ -494,13 +531,13 @@ void generate_catalog(const fs::path& root, const Manifest& m) {
     const CatalogItem& c = catalog[i];
     payload += i ? ",{\"No\":" : "{\"No\":";
     payload += std::to_string(c.no) + ",\"Folder\":";
-    json_str(payload, clean_inline(c.folder));
+    json_str(payload, c.folder);
     payload += ",\"Judul\":";
-    json_str(payload, clean_inline(c.title));
+    json_str(payload, c.title);
     payload += ",\"Judul Asli\":";
-    json_str(payload, clean_inline(c.origTitle));
+    json_str(payload, c.origTitle);
     payload += ",\"Artis\":";
-    json_str(payload, clean_inline(c.artist));
+    json_str(payload, c.artist);
     payload += "}";
   }
   payload += "],\"artistAssets\":[";

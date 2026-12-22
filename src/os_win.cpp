@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
+#include <io.h>
 #include <share.h>
 
 #include "core.hpp"
@@ -36,7 +37,6 @@ std::string narrow(const wchar_t* w, int len = -1) {
   return s;
 }
 
-// CommandLineToArgvW / CRT quoting rules: backslashes before a quote are doubled.
 void append_quoted(std::wstring& cmd, const std::wstring& arg) {
   if (!arg.empty() && arg.find_first_of(L" \t\"") == std::wstring::npos) {
     cmd += arg;
@@ -72,7 +72,6 @@ struct Bstr {
   std::wstring str() const { return b ? std::wstring(b, SysStringLen(b)) : std::wstring(); }
 };
 
-// Read through COM: netsh output labels follow the Windows display language.
 int rule_state(const std::wstring& name, int port) {
   Com<INetFwPolicy2> pol;
   if (FAILED(CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetFwPolicy2), (void**)&pol.p))) return -1;
@@ -171,6 +170,7 @@ namespace os {
 void init_console() {
   SetConsoleOutputCP(CP_UTF8);
   SetConsoleCP(CP_UTF8);
+  if (GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_PIPE) std::setvbuf(stdout, nullptr, _IONBF, 0);
 }
 
 std::vector<std::string> args(int, char**) {
@@ -224,7 +224,7 @@ std::int64_t mtime_ticks(const fs::path& p) {
 fs::path find_program(const fs::path& root, const std::string& name) {
   std::wstring file = wide(name) + L".exe";
   std::error_code ec;
-  if (fs::is_regular_file(root / file, ec)) return root / file;
+  if (!root.empty() && fs::is_regular_file(root / file, ec)) return root / file;
   DWORD n = GetEnvironmentVariableW(L"PATH", nullptr, 0);
   std::wstring path(n, L'\0');
   path.resize(GetEnvironmentVariableW(L"PATH", path.data(), n));
@@ -233,14 +233,22 @@ fs::path find_program(const fs::path& root, const std::string& name) {
     std::size_t semi = path.find(L';', start);
     std::wstring dir = path.substr(start, semi == std::wstring::npos ? std::wstring::npos : semi - start);
     dir.erase(std::remove(dir.begin(), dir.end(), L'"'), dir.end());
-    if (!dir.empty() && fs::is_regular_file(fs::path(dir) / file, ec)) return fs::path(dir) / file;
+    if (fs::path(dir).is_absolute() && fs::is_regular_file(fs::path(dir) / file, ec)) return fs::path(dir) / file;
     if (semi == std::wstring::npos) break;
     start = semi + 1;
   }
   return {};
 }
 
-// System32 tar.exe (bsdtar) reads zip; a GNU tar earlier on PATH cannot.
+fs::path system_program(const std::string& name) {
+  wchar_t sys[MAX_PATH];
+  UINT n = GetSystemDirectoryW(sys, MAX_PATH);
+  std::error_code ec;
+  if (n == 0 || n >= MAX_PATH) return {};
+  fs::path p = fs::path(sys) / (wide(name) + L".exe");
+  return fs::is_regular_file(p, ec) ? p : fs::path();
+}
+
 bool xlsx_extract(const fs::path& dir) {
   wchar_t sys[MAX_PATH];
   UINT n = GetSystemDirectoryW(sys, MAX_PATH);
@@ -274,7 +282,6 @@ RunResult run(const std::vector<std::string>& argv, Capture cap, const fs::path&
   PROCESS_INFORMATION pi{};
   std::wstring app = wide(argv[0]);
   std::wstring dir = cwd.empty() ? std::wstring() : cwd.wstring();
-  // GUI mode has no console: without CREATE_NO_WINDOW every ffmpeg/tar call opens a new console window.
   DWORD flags = GetConsoleWindow() ? 0 : CREATE_NO_WINDOW;
   BOOL ok = CreateProcessW(app.c_str(), cmd.data(), nullptr, nullptr, TRUE, flags, nullptr,
                            dir.empty() ? nullptr : dir.c_str(), &si, &pi);
@@ -312,11 +319,35 @@ std::FILE* open_write(const fs::path& p) {
   return _wfsopen(p.c_str(), L"wb", _SH_DENYNO);
 }
 
+bool flush_to_disk(std::FILE* f) {
+  return std::fflush(f) == 0 && _commit(_fileno(f)) == 0;
+}
+
 bool seek(std::FILE* f, std::uint64_t off) {
   return _fseeki64(f, std::int64_t(off), SEEK_SET) == 0;
 }
 
-// Only active adapters with an IPv4 default gateway, ordered by interface metric.
+FileLock::FileLock(const fs::path& p) {
+  HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+  if (h == INVALID_HANDLE_VALUE) busy = GetLastError() == ERROR_SHARING_VIOLATION;
+  else handle = reinterpret_cast<std::intptr_t>(h);
+}
+
+FileLock::~FileLock() {
+  if (held()) CloseHandle(reinterpret_cast<HANDLE>(handle));
+}
+
+HwInfo hardware() {
+  HwInfo hw;
+  MEMORYSTATUSEX ms{};
+  ms.dwLength = sizeof ms;
+  if (GlobalMemoryStatusEx(&ms)) hw.ramMB = ms.ullTotalPhys / (1024 * 1024);
+  SYSTEM_INFO si{};
+  GetSystemInfo(&si);
+  hw.threads = si.dwNumberOfProcessors;
+  return hw;
+}
+
 std::vector<LanAddr> lan_ipv4() {
   std::vector<std::pair<ULONG, LanAddr>> found;
   ULONG flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
@@ -392,7 +423,6 @@ bool net_init() {
   return WSAStartup(MAKEWORD(2, 2), &d) == 0;
 }
 
-// SO_EXCLUSIVEADDRUSE: without it Windows lets another process bind the same port without an error.
 sock_t listen_tcp(int port, std::string& err) {
   SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (s == INVALID_SOCKET) {
@@ -419,6 +449,12 @@ sock_t accept_conn(sock_t s) {
   DWORD timeout = 120000;
   setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof timeout);
   return sock_t(c);
+}
+
+std::uint32_t peer_ipv4(sock_t s) {
+  sockaddr_in a{};
+  int len = sizeof a;
+  return getpeername(SOCKET(s), reinterpret_cast<sockaddr*>(&a), &len) == 0 ? a.sin_addr.s_addr : 0;
 }
 
 long recv_some(sock_t s, char* buf, std::size_t len) {
@@ -452,6 +488,22 @@ void wake_listener(int port) {
   a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   connect(s, reinterpret_cast<sockaddr*>(&a), sizeof a);
   closesocket(s);
+}
+
+sock_t connect_loopback(int port, int recvTimeoutSec) {
+  SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (s == INVALID_SOCKET) return BAD_SOCK;
+  DWORD timeout = DWORD(recvTimeoutSec) * 1000;
+  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof timeout);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(u_short(port));
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (connect(s, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
+    closesocket(s);
+    return BAD_SOCK;
+  }
+  return sock_t(s);
 }
 
 namespace {

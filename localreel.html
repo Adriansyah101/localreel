@@ -25,7 +25,6 @@
     :root { --vh: 100dvh; }
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  /* clip, not hidden: overflow-x:hidden turns body into a scroll container and position:sticky on .topbar stops working. */
   html, body {
     max-width: 100%;
     overflow-x: clip;
@@ -859,8 +858,12 @@
   .player video#localVideo { position:relative; z-index:2; width:100%; height:100%; display:block; object-fit:contain; border-radius:12px; background:#000; transition:transform .18s ease, filter .18s ease; }
   .watch-container.theater .player video#localVideo { border-radius:0; }
   .player.ambient-on video#localVideo { background:transparent; }
+  #localVideo::cue { background-color:var(--cue-bg); color:var(--cue-color); text-shadow:var(--cue-edge); }
+  .cue-layer { position:absolute; inset:0; z-index:2; container-type:size; pointer-events:none; }
+  #cueText { position:absolute; left:4%; right:4%; bottom:76px; text-align:center; white-space:var(--cue-space); text-wrap:balance; font-size:var(--cue-size); line-height:normal; }
+  #cueText span { padding:0 .3em; box-decoration-break:clone; -webkit-box-decoration-break:clone; unicode-bidi:plaintext; background-color:var(--cue-bg); color:var(--cue-color); text-shadow:var(--cue-edge); }
+  .player.idle #cueText { bottom:max(8px, 4%); transition:bottom .15s .2s; }
 
-  /* Margin stays within .watch-overlay padding; no filter/mask on the canvas (WebRender re-renders it offscreen per update), ::after fades the edges. */
   .ambient-glow {
     --glow-x: 24px;
     --glow-top: 16px;
@@ -964,6 +967,8 @@
   .ctl:hover { background:rgba(255,255,255,.12); }
   .ctl.active-panel { background:rgba(62,166,255,.22); color:var(--accent); }
   .ctl svg { width:24px; height:24px; fill:currentColor; }
+  .ctl[hidden] { display:none; }
+  .ctl.cc-on { color:var(--accent); }
   #volSlider { width:0; opacity:0; transition:.15s; accent-color:#fff; cursor:pointer; }
   .vol:hover #volSlider, #volSlider:focus { width:96px; opacity:1; margin-right:8px; }
   .vol { display:flex; align-items:center; }
@@ -1022,6 +1027,11 @@
     font-weight:700;
   }
   .menu-pill:disabled { opacity:0.35; cursor:not-allowed; }
+  #subsMenu { max-height:calc(100% - 70px); }
+  .menu .menu-title.cue-head { display:flex; align-items:center; justify-content:space-between; }
+  .cue-rows { display:grid; grid-template-columns:auto minmax(0,1fr); gap:6px 10px; align-items:center; font-size:12px; color:var(--text-muted); }
+  .cue-rows .menu-pills { gap:4px; }
+  .cue-rows .menu-pill { padding:5px 7px; }
 
   .menu-toggle-row {
     display:flex;
@@ -1408,6 +1418,8 @@
       max-width:calc(100vw - 28px);
       max-height:min(340px, calc(var(--vh) - 150px));
     }
+    .player:not(:fullscreen):has(#subsMenu.open, #settingsMenu.open) { z-index:3; }
+    .player:not(:fullscreen) :is(#subsMenu, #settingsMenu) { top:calc(100% + 8px); bottom:auto; max-height:none; }
     .moments-grid {
       grid-template-columns:repeat(auto-fill, minmax(104px, 1fr));
       gap:6px;
@@ -1463,6 +1475,10 @@
       gap:6px;
     }
   }
+
+  .ctl-row > .ctl { flex-shrink:1; min-width:22px; }
+  .ctl-row > .ctl.ab { min-width:auto; }
+  #autoBtn { min-width:34px; }
 </style>
 </head>
 <body>
@@ -1547,6 +1563,7 @@
         <svg viewBox="0 0 24 24"><path d="M19 6.4L17.6 5 12 10.6 6.4 5 5 6.4 10.6 12 5 17.6 6.4 19 12 13.4 17.6 19 19 17.6 13.4 12z"/></svg>
       </button>
       <video id="localVideo" playsinline></video>
+      <div class="cue-layer"><div id="cueText"></div></div>
       <div class="dtap-zone left" id="dtapLeft" aria-hidden="true"><span class="dtap-pill" id="dtapLeftText"></span></div>
       <div class="dtap-zone right" id="dtapRight" aria-hidden="true"><span class="dtap-pill" id="dtapRightText"></span></div>
       <div class="spinner"></div>
@@ -1554,6 +1571,7 @@
       <div class="flash" id="flash"></div>
       <div class="moments-menu" id="momentsMenu"></div>
       <div class="menu" id="settingsMenu"></div>
+      <div class="menu" id="subsMenu"></div>
       <div class="yt-bottom" id="controls">
         <div class="seek" id="seek">
           <div class="seek-rail"><div id="seekBuffer"></div><div id="seekHover"></div><div id="seekPlayed"></div><div id="seekLoop"></div><div id="seekMarks"></div><div id="seekAB"></div><span id="seekDot"></span></div>
@@ -1570,6 +1588,7 @@
           <button class="ctl ab" id="abBtn" data-i18n-title="player.abTip" data-i18n-aria="player.abAria"><span class="ctl-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z"/></svg></span><span class="ctl-text">A-B</span></button>
           <button class="ctl" id="abResetBtn" data-i18n-title="player.abReset"><svg viewBox="0 0 24 24"><path d="M19 6.4L17.6 5 12 10.6 6.4 5 5 6.4 10.6 12 5 17.6 6.4 19 12 13.4 17.6 19 19 17.6 13.4 12z"/></svg></button>
           <button class="ctl" id="autoBtn" data-i18n-title="player.autoplay"><span class="switch"></span></button>
+          <button class="ctl" id="ccBtn" data-i18n-title="player.subs" data-i18n-aria="player.subs" hidden><svg viewBox="0 0 24 24"><path d="M19 4H5a2 2 0 00-2 2v12a2 2 0 002 2h14a2 2 0 002-2V6a2 2 0 00-2-2zm-8 7H9.5v-.5h-2v3h2V13H11v1a1 1 0 01-1 1H7a1 1 0 01-1-1v-4a1 1 0 011-1h3a1 1 0 011 1v1zm7 0h-1.5v-.5h-2v3h2V13H18v1a1 1 0 01-1 1h-3a1 1 0 01-1-1v-4a1 1 0 011-1h3a1 1 0 011 1v1z"/></svg></button>
           <button class="ctl" id="settingsBtn" data-i18n-title="player.settings"><svg viewBox="0 0 24 24"><path d="M19.4 13a7.5 7.5 0 000-2l2.1-1.6-2-3.5-2.5 1a7.3 7.3 0 00-1.7-1L15 3.3h-4l-.4 2.6a7.3 7.3 0 00-1.7 1l-2.4-1-2 3.5L6.6 11a7.5 7.5 0 000 2l-2.1 1.6 2 3.5 2.5-1c.5.4 1.1.7 1.7 1l.4 2.6h4l.4-2.6c.6-.3 1.2-.6 1.7-1l2.4 1 2-3.5L19.4 13zM13 15.5a3.5 3.5 0 110-7 3.5 3.5 0 010 7z"/></svg></button>
           <button class="ctl" id="pipBtn" data-i18n-title="player.pip"><svg viewBox="0 0 24 24"><path d="M19 11h-8v6h8v-6zm4 8V5a2 2 0 00-2-2H3a2 2 0 00-2 2v14a2 2 0 002 2h18a2 2 0 002-2zm-2 0H3V5h18v14z"/></svg></button>
           <button class="ctl" id="theaterBtn" data-i18n-title="player.theater"><svg viewBox="0 0 24 24"><path d="M19 6H5a2 2 0 00-2 2v8a2 2 0 002 2h14a2 2 0 002-2V8a2 2 0 00-2-2zm0 10H5V8h14v8z"/></svg></button>
@@ -1717,6 +1736,30 @@ const I18N = {
   'player.pip': ['Miniplayer (i)', 'Miniplayer (i)'],
   'player.theater': ['Mode bioskop (t)', 'Theater mode (t)'],
   'player.fullscreen': ['Layar penuh (f)', 'Full screen (f)'],
+  'player.subs': ['Subtitle (CC)', 'Subtitles (CC)'],
+  'subs.title': ['Subtitle', 'Subtitles'],
+  'subs.off': ['Mati', 'Off'],
+  'subs.orig': ['Asli', 'Original'],
+  'cue.title': ['Tampilan', 'Appearance'],
+  'cue.reset': ['Reset', 'Reset'],
+  'cue.bg': ['Latar', 'Background'],
+  'cue.opacity': ['Opasitas', 'Opacity'],
+  'cue.color': ['Teks', 'Text'],
+  'cue.edge': ['Tepi teks', 'Text edge'],
+  'cue.size': ['Ukuran', 'Size'],
+  'cue.black': ['Hitam', 'Black'],
+  'cue.gray': ['Abu gelap', 'Dark gray'],
+  'cue.white': ['Putih', 'White'],
+  'cue.yellow': ['Kuning', 'Yellow'],
+  'cue.none': ['Tanpa', 'None'],
+  'cue.shadow': ['Bayangan', 'Shadow'],
+  'cue.outline': ['Outline', 'Outline'],
+  'cue.small': ['Kecil', 'Small'],
+  'cue.normal': ['Normal', 'Normal'],
+  'cue.large': ['Besar', 'Large'],
+  'cue.huge': ['Sangat Besar', 'Extra Large'],
+  'flash.subsOff': ['Subtitle mati', 'Subtitles off'],
+  'flash.subsFailed': ['Subtitle {name} tidak bisa dimuat', 'Subtitles {name} could not be loaded'],
   'upnext.title': ['Berikutnya', 'Up Next'],
   'watch.details': ['Judul: {title}\nFile: {file}', 'Title: {title}\nFile: {file}'],
   'moments.title': ['Momen Video', 'Video Moments'],
@@ -1797,7 +1840,6 @@ let homeSeed = createSeed();
 const CELL_W = 480, CELL_H = 270, THUMB_QUALITY = 0.8, THUMB_SLICE_MS = 8, THUMB_EXTRACT_TIMEOUT_MS = 8500;
 const isSpriteSize = (w, h) => (w === 1920 && h === 1080) || (w === 960 && h === 540) || (w === 1280 && h === 720);
 
-// LRU by Map insertion order; owned = imgUrl is this cache's own Blob URL, .dat/video/artist URLs belong to the scan.
 const memThumbCache = new Map();
 const THUMB_CACHE_MAX = 200;
 let scanBlobUrls = [];
@@ -1977,12 +2019,10 @@ function trackedObjectUrl(urls, blob) {
   return url;
 }
 
-// commitScan swaps this in and revokes the old Blob URLs, so a cancelled or failed scan leaves the session intact.
 function newScanState() {
   return { files: [], artistMap: new Map(), artistList: [], urls: [], stealth: new Map(), stealthDirs: new Map() };
 }
 
-// Keyed by disguised basename so moved items still match; the legacy flat format (file entries only) is still accepted.
 function applyStealthManifest(scan, text) {
   if (!text) return;
   let manifest;
@@ -2007,31 +2047,61 @@ function applyStealthManifest(scan, text) {
   });
 }
 
-// Audio stays out, as in "localreel scan"; entries without a mime come from versions that only disguised .webm.
 function isVideoStealth(meta) {
   return !meta.mime || String(meta.mime).startsWith('video/');
 }
 
-// Artist photos are detected from the original path because Artist-main and its contents may be disguised.
 function artistPhotoName(scan, relPath, name, stealth) {
   if (stealth) return String(stealth.mime || '').startsWith('image/') ? stealth.origName : '';
   const dirs = relPath.split('/').slice(0, -1).map(seg => scan.stealthDirs.get(seg) || seg);
   return IMAGE_EXTS.has(name.split('.').pop().toLowerCase()) && dirs.some(d => d.toLowerCase() === 'artist-main') ? name : '';
 }
 
-// The browser gives .bin files no type; the Blob gets the original mime from the manifest.
 function artistPhotoBlob(file, stealth) {
   return stealth && stealth.mime ? file.slice(0, file.size, stealth.mime) : file;
 }
 
-// Dot folders (including .thumbnails) and src/ at the root are skipped, as in "localreel scan".
 function isSkippedDir(name, atRoot) {
   return name.startsWith('.') || (atRoot && name.toLowerCase() === 'src');
 }
 
 const parseTimes = t => Array.isArray(t) ? t.map(Number).filter(n => isFinite(n) && n >= 0) : [];
 
-// One record shape for picked files and the preloaded payload; omitted fields mean "no cache data yet".
+const SUB_NAME = /^[0-9a-f]{16}\.(orig|[a-z]{2,3})\.vtt$/;
+const subOrder = (a, b) => (a.code === 'orig') !== (b.code === 'orig') ? (a.code === 'orig' ? -1 : 1) : a.code.localeCompare(b.code);
+
+function preloadedSubs(list) {
+  if (location.protocol === 'file:' || !Array.isArray(list)) return [];
+  return list.map(rel => {
+    const m = SUB_NAME.exec(String(rel).split('/').pop());
+    return m ? { code: m[1], src: encodePath(normalizeRelPathJs(rel)) } : null;
+  }).filter(Boolean).sort(subOrder);
+}
+
+function applySubFiles(scan, subFiles) {
+  if (!subFiles.size) return;
+  const byHash = new Map();
+  subFiles.forEach((file, name) => {
+    const hash = name.slice(0, 16);
+    if (!byHash.has(hash)) byHash.set(hash, []);
+    byHash.get(hash).push({ code: SUB_NAME.exec(name)[1], src: trackedObjectUrl(scan.urls, file.slice(0, file.size, 'text/vtt')) });
+  });
+  scan.files.forEach(f => { f.subs = (byHash.get(sha256Hex16(f.origRelPath)) || []).sort(subOrder); });
+}
+
+async function readSubFiles(dirHandle) {
+  const subFiles = new Map();
+  try {
+    const thumbDir = await dirHandle.getDirectoryHandle('.thumbnails');
+    for await (const entry of thumbDir.values()) {
+      if (entry.kind === 'file' && SUB_NAME.test(entry.name)) subFiles.set(entry.name, await entry.getFile());
+    }
+  } catch (e) {
+    if (e.name !== 'NotFoundError') console.warn('[localreel] .thumbnails subtitles are unreadable:', e);
+  }
+  return subFiles;
+}
+
 function videoFile(name, fields) {
   const ext = name.split('.').pop().toLowerCase();
   return {
@@ -2044,6 +2114,7 @@ function videoFile(name, fields) {
     seconds: 0,
     sprite: false,
     times: [],
+    subs: [],
     fileObj: null,
     ...fields
   };
@@ -2063,7 +2134,6 @@ function scannedVideo(scan, file, relPath, rootName, stealth) {
   });
 }
 
-// Shared by the directory-handle walk and the file input; getFile runs only for files that are kept.
 async function addScannedFile(scan, name, relPath, rootName, getFile) {
   const stealth = scan.stealth.get(name);
   const artistName = artistPhotoName(scan, relPath, name, stealth);
@@ -2099,7 +2169,6 @@ function commitScan(scan, label) {
   reconcileData();
 }
 
-// Only the failed scan's URLs; URLs created lazily for the active rows stay in scanBlobUrls.
 function rollbackScan(scan) {
   scan.urls.forEach(url => URL.revokeObjectURL(url));
 }
@@ -2133,11 +2202,29 @@ function formatDuration(sec) {
   return `${m}:${String(r).padStart(2, '0')}`;
 }
 
+const IMAGE_EXT_END = new RegExp(`\\.(?:${[...IMAGE_EXTS].join('|')})$`);
+
 function normalizeName(str) {
   return String(str || '')
     .toLowerCase()
-    .replace(/\.[^/.]+$/, '')
+    .replace(IMAGE_EXT_END, '')
     .replace(/[^a-z0-9]/g, '');
+}
+
+const VIDEO_EXT_END = new RegExp(`\\.(?:${[...VIDEO_EXTS].join('|')})$`);
+
+function titleKey(str) {
+  return String(str || '')
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(VIDEO_EXT_END, '')
+    .replace(/[^\p{L}\p{M}\p{N}]/gu, '');
+}
+
+function wholeTitleRegex(key) {
+  const start = /^\p{N}/u.test(key) ? '\\p{N}' : /^\p{Script=Latin}/u.test(key) ? '\\p{Script=Latin}' : '';
+  const end = /\p{Script=Latin}$/u.test(key) ? '\\p{N}\\p{Script=Latin}' : '\\p{N}';
+  return new RegExp(`${start && `(?:^|[^${start}])`}${[...key].join('[^\\p{L}\\p{M}\\p{N}]*')}(?![${end}])`, 'u');
 }
 
 function registerArtistAsset(scan, label, url) {
@@ -2147,7 +2234,7 @@ function registerArtistAsset(scan, label, url) {
     scan.artistMap.set(norm, url);
   }
   if (!scan.artistList.some(a => a.norm === norm && a.url === url)) {
-    scan.artistList.push({ norm, url, raw: String(label || '') });
+    scan.artistList.push({ norm, url });
   }
 }
 
@@ -2166,7 +2253,6 @@ const artistKey = name => String(name || '').toLowerCase().replace(/[^\p{L}\p{N}
 const rowHasArtist = (row, key) => splitArtistNames(row.artist).some(p => artistKey(p) === key);
 const artistAttr = name => ` data-artist="${escapeHtml(name)}"`;
 
-// Original separators (feat., &, x) are kept; only the artist names become links.
 function artistLinksHtml(artistName) {
   const cleaned = String(artistName || '').trim();
   if (!splitArtistNames(cleaned).length) return escapeHtml(cleaned);
@@ -2175,7 +2261,6 @@ function artistLinksHtml(artistName) {
     .join('');
 }
 
-// A name from ?artist= may differ in case; use the spelling recorded in the catalog.
 function canonicalArtist(name) {
   const key = artistKey(name);
   for (const r of mergedRows) {
@@ -2264,6 +2349,7 @@ async function pickFolder() {
     dirHandle = await window.showDirectoryPicker({ mode: 'read' });
     applyStealthManifest(scan, await readThumbText(dirHandle, 'manifest.json'));
     await scanDirectoryHandle(scan, dirHandle, '', dirHandle.name);
+    applySubFiles(scan, await readSubFiles(dirHandle));
     const idxText = await readThumbText(dirHandle, 'index.json');
     if (idxText) {
       try {
@@ -2302,7 +2388,6 @@ async function scanDirectoryHandle(scan, dirHandle, parentPath, rootName) {
   }
 }
 
-// getDat(name) returns the .dat File from whichever source was picked, or null when it is absent.
 async function applyThumbIndex(scan, text, getDat) {
   const index = JSON.parse(String(text || '{}').replace(/^\uFEFF/, ''));
 
@@ -2319,7 +2404,6 @@ async function applyThumbIndex(scan, text, getDat) {
     const df = await getDat(`${hash}.dat`);
     const hasDat = Boolean(df && df.size > 0);
     f.times = parseTimes(entry.t);
-    // Same rule as the exe: a v4 sprite sheet always carries exactly 15 frame times.
     f.sprite = Number(entry.v) === 4 && f.times.length === 15 && hasDat;
     if (hasDat) {
       f.thumbRelPath = `.thumbnails/${hash}.dat`;
@@ -2335,6 +2419,7 @@ async function handleInputFiles(fileList) {
 
   let indexFile = null;
   const datFileMap = new Map();
+  const subFiles = new Map();
   const manifestFile = Array.from(fileList).find(f => normalizeRelPathJs(f.webkitRelativePath).endsWith('/.thumbnails/manifest.json'));
   if (manifestFile) applyStealthManifest(scan, await manifestFile.text());
 
@@ -2348,6 +2433,8 @@ async function handleInputFiles(fileList) {
       const datName = wRel.split('/').pop();
       if (datName && datName.endsWith('.dat') && file.size > 0) {
         datFileMap.set(datName, file);
+      } else if (datName && SUB_NAME.test(datName)) {
+        subFiles.set(datName, file);
       }
       continue;
     }
@@ -2355,6 +2442,7 @@ async function handleInputFiles(fileList) {
     if (parts.slice(1, -1).some((seg, i) => isSkippedDir(seg, i === 0))) continue;
     await addScannedFile(scan, file.name, normalizeRelPathJs(parts.slice(1).join('/')), rootName, () => file);
   }
+  applySubFiles(scan, subFiles);
   if (indexFile) {
     try {
       await applyThumbIndex(scan, await indexFile.text(), name => datFileMap.get(name) || null);
@@ -2369,9 +2457,7 @@ function loadPreloadedScan() {
   if (!PRELOADED_SCAN || !Array.isArray(PRELOADED_SCAN.files)) return false;
 
   activeCatalog = (Array.isArray(PRELOADED_SCAN.catalog) ? PRELOADED_SCAN.catalog : []).filter(item => {
-    const f = String(item && item.Folder || '').trim().toLowerCase();
     const j = String(item && item.Judul || '').trim();
-    if (f === 'total video') return false;
     if (/^\d+$/.test(j) && !String(item && item['Judul Asli'] || '').trim() && !String(item && item.Artis || '').trim()) return false;
     return true;
   });
@@ -2383,7 +2469,6 @@ function loadPreloadedScan() {
       }
     });
   }
-
 
   scan.files = PRELOADED_SCAN.files.map(f => {
     const relPath = normalizeRelPathJs(f.relPath);
@@ -2397,7 +2482,8 @@ function loadPreloadedScan() {
       duration: typeof f.duration === 'number' ? formatDuration(f.duration) : (f.duration || ''),
       seconds: Number(f.duration) || 0,
       sprite: Boolean(f.sprite),
-      times: parseTimes(f.times)
+      times: parseTimes(f.times),
+      subs: preloadedSubs(f.subs)
     });
   }).filter(f => VIDEO_EXTS.has(f.ext));
   const { root, excelSource, scannedAt } = PRELOADED_SCAN, n = activeCatalog.length;
@@ -2422,6 +2508,7 @@ function fileFields(f) {
     seconds: f.seconds || 0,
     sprite: Boolean(f.sprite),
     times: f.times || [],
+    subs: f.subs || [],
     ext: f.ext,
     isWebm: f.isWebm,
     size: f.size,
@@ -2436,25 +2523,26 @@ function reconcileData() {
   const rows = [];
 
   activeCatalog.forEach(item => {
-    const normTitle = normalizeName(item.Judul);
-    const normOrig = normalizeName(item['Judul Asli']);
-    const normFolder = normalizeName(item.Folder);
+    const normTitle = titleKey(item.Judul);
+    const normOrig = titleKey(item['Judul Asli']);
+    const normFolder = titleKey(item.Folder);
 
     let candidateIndices = [];
     scannedFiles.forEach((f, idx) => {
       if (usedIndices.has(idx)) return;
-      const fNorm = normalizeName(f.baseName);
-      const folderMatch = !normFolder || normalizeName(f.folder) === normFolder;
+      const fNorm = titleKey(f.baseName);
+      const folderMatch = !normFolder || titleKey(f.folder) === normFolder;
       if (folderMatch && ((normTitle && fNorm === normTitle) || (normOrig && fNorm === normOrig))) {
         candidateIndices.push(idx);
       }
     });
 
     if (candidateIndices.length === 0) {
+      const origInName = normOrig.length > 5 ? wholeTitleRegex(normOrig) : null;
       scannedFiles.forEach((f, idx) => {
         if (usedIndices.has(idx)) return;
-        const fNorm = normalizeName(f.baseName);
-        if ((normTitle && fNorm === normTitle) || (normOrig.length > 5 && fNorm.includes(normOrig))) {
+        const fNorm = titleKey(f.baseName);
+        if ((normTitle && fNorm === normTitle) || (origInName && origInName.test(f.baseName.normalize('NFC').toLowerCase()))) {
           candidateIndices.push(idx);
         }
       });
@@ -2527,7 +2615,6 @@ function slugify(text) {
     .replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '');
 }
 
-// The ?v= slug follows the title; duplicate titles get -2, -3 in catalog order so slugs stay unique.
 function assignSlugs(rows) {
   const used = new Set();
   rows.forEach(r => {
@@ -2548,7 +2635,6 @@ function getThumbAssetUrl(row) {
 function getVideoSourceUrl(row) {
   if (row.fileObj) {
     if (!row._blobUrl) {
-      // A disguised .bin has no type from its extension; give the Blob the original type.
       const blob = row.mime ? row.fileObj.slice(0, row.fileObj.size, row.mime) : row.fileObj;
       row._blobUrl = trackedObjectUrl(scanBlobUrls, blob);
     }
@@ -2560,12 +2646,10 @@ function getVideoSourceUrl(row) {
   return '';
 }
 
-// play() rejects with AbortError whenever a pause or a new source interrupts it; only other failures are reported.
 function playVideo(v) {
   v.play().catch(err => { if (err.name !== 'AbortError') console.warn('[play]', err.name, err.message); });
 }
 
-// Dropping src alone keeps the decoder and buffered data alive until GC; load() releases them now.
 function unloadVideo(v) {
   v.pause();
   v.removeAttribute('src');
@@ -2786,9 +2870,8 @@ const ICON = {
 };
 let previewMuted = true;
 
-const clockText = s => formatDuration(s) || '0:00';
+const clock = s => formatDuration(s) || '0:00';
 
-// Sprite v4 layout (4x4): cell 0 = cover, cells 1..15 = moments 1..15 (times[i-1]).
 function momentCellPos(i) {
   const cell = Math.max(1, Math.min(15, Number(i) || 1));
   return `${(cell % 4) * 100 / 3}% ${Math.floor(cell / 4) * 100 / 3}%`;
@@ -2817,7 +2900,7 @@ function showMoment(el, row) {
   sprite.style.backgroundPosition = momentCellPos(i);
   const t = momentTime(row, i);
   const pill = el.querySelector('.preview-pill');
-  if (pill) pill.textContent = t === null ? `${i}/15` : `▶ ${clockText(t)}`;
+  if (pill) pill.textContent = t === null ? `${i}/15` : `▶ ${clock(t)}`;
   const fill = el.querySelector('.hover-progress-fill');
   if (fill) fill.style.transform = `scaleX(${i / 15})`;
 }
@@ -2856,7 +2939,7 @@ function startHoverVideo(el, row) {
   vid.ontimeupdate = () => {
     if (!alive() || !isFinite(vid.duration)) return;
     if (fill) fill.style.transform = `scaleX(${vid.currentTime / vid.duration})`;
-    if (badge) badge.textContent = `${clockText(vid.currentTime)} / ${clockText(vid.duration)}`;
+    if (badge) badge.textContent = `${clock(vid.currentTime)} / ${clock(vid.duration)}`;
   };
   vid.onerror = () => {
     if (!alive()) return;
@@ -2980,6 +3063,7 @@ function toggleViewMode() {
   viewMode = viewMode === 'grid' ? 'list' : 'grid';
   $('viewToggleBtn').textContent = t(viewMode === 'grid' ? 'top.tableView' : 'top.gridView');
   render();
+  pushAppState(true);
 }
 
 function escapeHtml(str) {
@@ -3275,7 +3359,6 @@ function toggleSidebar() {
   setSidebarOpen(!document.body.classList.contains('side-open'));
 }
 
-// Capture phase: Escape closes the drawer without also closing the player behind it.
 window.addEventListener('keydown', e => {
   if (e.key !== 'Escape' || !document.body.classList.contains('side-open')) return;
   e.stopPropagation();
@@ -3317,7 +3400,6 @@ function renderArtistHeader() {
   `;
 }
 
-// Capture phase: clicking an artist name or photo inside a card must not open the player.
 document.addEventListener('click', e => {
   const el = e.target.closest('[data-artist]');
   if (!el) return;
@@ -3372,7 +3454,26 @@ function renderPagination(totalFiltered, startIdx, endIdx, totalPages) {
 
 const player = $('player'), video = $('localVideo'), seekBar = $('seek'), tipVideo = $('tipVideo');
 const seekTip = $('seekTip'), tipFrame = $('tipFrame'), momentsMenu = $('momentsMenu'), momentsBtn = $('momentsBtn');
-const ambientGlow = $('ambientGlow');
+const ambientGlow = $('ambientGlow'), subsMenu = $('subsMenu');
+let subChoice = store.get('subs', 'off');
+const CUE_DEFAULTS = { bg: 'black', opacity: '75', color: 'white', edge: 'none', size: 'normal' };
+const CUE_OPTIONS = {
+  bg: ['black', 'gray', 'white'],
+  opacity: ['0', '25', '50', '75', '100'],
+  color: ['white', 'yellow', 'black'],
+  edge: ['none', 'shadow', 'outline'],
+  size: ['small', 'normal', 'large', 'huge']
+};
+const CUE_RGB = { black: '0 0 0', gray: '64 64 64', white: '255 255 255', yellow: '255 255 0' };
+const CUE_SIZE = { small: 'max(12px, 4cqmin)', normal: 'max(14px, 5.5cqmin)', large: 'max(16px, 7.25cqmin)', huge: 'max(18px, 10cqmin)' };
+const CUE_EDGE = {
+  none: [],
+  shadow: ['.06em .06em .08em', '0 0 .2em'],
+  outline: ['-.07em 0 0', '.07em 0 0', '0 -.07em 0', '0 .07em 0', '-.05em -.05em 0', '.05em -.05em 0', '-.05em .05em 0', '.05em .05em 0']
+};
+const savedCueStyle = store.get('subStyle', null);
+let cueStyle = { ...CUE_DEFAULTS };
+for (const k in CUE_OPTIONS) if (CUE_OPTIONS[k].includes(savedCueStyle?.[k])) cueStyle[k] = savedCueStyle[k];
 let autoNext = store.get('auto', true);
 let theater = store.get('theater', false);
 let rate = store.get('rate', 1);
@@ -3383,7 +3484,6 @@ let toneMode = store.get('tone', 'normal');
 let cinematicGlow = Boolean(store.get('cinematic_glow', false));
 let loopA = null, loopB = null, loopFrame = 0;
 
-// The glow canvas is never read (a canvas that drew a video is tainted on file://); only ambientProbe reads pixels.
 const AMBIENT_MIN_STEP_MS = 200, AMBIENT_BLEND = 0.6, AMBIENT_CANVAS_W = 24, AMBIENT_CELL_PX = 64, AMBIENT_EDGE = 0.03, AMBIENT_INSETS = [0.15, 0.36];
 const AMBIENT_FRAME_N = 128, AMBIENT_PROBE_MS = 2000, AMBIENT_PROBE_MAX_MS = 16000, AMBIENT_PROBE_STEP = 4;
 const AMBIENT_BAR_LEVEL = 20, AMBIENT_BAR_MIN = 0.02, AMBIENT_RESIZE_MS = 120, AMBIENT_UPSCALE = 4;
@@ -3416,7 +3516,6 @@ function stopAmbientGlow(clear = false) {
   setAmbientClip('');
 }
 
-// Bars count only if content spans the other axis and both bars match; the crop only grows, so dark frames never cut content.
 function probeAmbientCrop() {
   const n = AMBIENT_FRAME_N, step = AMBIENT_PROBE_STEP;
   ambientProbeCtx.drawImage(ambientFrame, 0, 0);
@@ -3454,7 +3553,6 @@ function probeAmbientCrop() {
   } : frame;
 }
 
-// Edge strips of s (frame pixels) are stretched by far around d (player pixels); inset > 0 samples inside and skips the center.
 function drawAmbientPatches(s, d, far, inset) {
   const ex = s.w * AMBIENT_EDGE, ey = s.h * AMBIENT_EDGE;
   const cols = [[s.x + s.w * inset, ex, d.x - far, far], [s.x, s.w, d.x, d.w], [s.x + s.w * (1 - inset) - ex, ex, d.x + d.w, far]];
@@ -3482,7 +3580,6 @@ function sampleAmbientColor(force = false) {
   if (ambientMix.width !== cw || ambientMix.height !== ch) {
     ambientMix.width = cw;
     ambientMix.height = ch;
-    // Firefox GPU magnification rounds bilinear weights to 1/16 texel; pre-upscaling in 2D avoids visible bands.
     ambientGlow.width = cw * AMBIENT_UPSCALE;
     ambientGlow.height = ch * AMBIENT_UPSCALE;
     force = true;
@@ -3505,7 +3602,6 @@ function sampleAmbientColor(force = false) {
   ambientMixCtx.globalCompositeOperation = 'source-over';
   ambientMixCtx.globalAlpha = force ? 1 : AMBIENT_BLEND;
   drawAmbientPatches(s, d, far, 0);
-  // Bars unknown (file:// cannot probe): lighten in colors from inside the frame so baked-in bars do not darken the glow.
   if (!ambientCrop) {
     ambientMixCtx.globalCompositeOperation = 'lighten';
     ambientMixCtx.globalAlpha = 1;
@@ -3531,7 +3627,7 @@ function syncAmbientLoop() {
   stopAmbientGlow(false);
   player.classList.toggle('ambient-on', cinematicGlow);
   player.classList.toggle('tone-dim', toneMode === 'dim');
-  if (!cinematicGlow || !isOpen()) {
+  if (!cinematicGlow || !isOpen() || document.fullscreenElement) {
     setAmbientClip('');
     return;
   }
@@ -3548,6 +3644,7 @@ new ResizeObserver(() => {
   clearTimeout(ambientResizeTimer);
   ambientResizeTimer = setTimeout(() => sampleAmbientColor(true), AMBIENT_RESIZE_MS);
 }).observe(player);
+document.addEventListener('fullscreenchange', syncAmbientLoop);
 
 function setCinematicGlow(enabled) {
   cinematicGlow = Boolean(enabled);
@@ -3581,7 +3678,6 @@ video.muted = Boolean(store.get('muted', false));
 
 const isOpen = () => $('watchOverlay').classList.contains('open');
 const titleOf = r => r.origTitle && r.origTitle !== '-' ? r.origTitle : r.title;
-const clock = s => formatDuration(s) || '0:00';
 
 let suppressHistoryPush = false;
 let lastKnownScrollY = 0;
@@ -3607,7 +3703,6 @@ function buildViewState() {
   };
 }
 
-// Same path with a query: on file:// pushState may only change the query or fragment.
 function stateUrl(st) {
   const params = new URLSearchParams();
   if (st.playingSlug) params.set('v', st.playingSlug);
@@ -3643,7 +3738,6 @@ function pushAppState(replace = false) {
   writeHistory(st, replace);
 }
 
-// The scroll position is written to the history entry on navigation only, not on every scroll event.
 function updateCurrentScrollState() {
   if (suppressHistoryPush || !window.history || !window.history.replaceState || isOpen()) return;
   try {
@@ -3680,7 +3774,7 @@ window.addEventListener('popstate', e => {
     const searchEl = $('searchInput');
     if (searchEl) searchEl.value = st.searchQuery || '';
     const viewBtn = $('viewToggleBtn');
-    if (viewBtn) viewBtn.textContent = viewMode === 'grid' ? 'Tampilan Tabel' : 'Tampilan Grid';
+    if (viewBtn) viewBtn.textContent = t(viewMode === 'grid' ? 'top.tableView' : 'top.gridView');
 
     render();
 
@@ -3733,6 +3827,7 @@ function playLocal(realIndex, fromPopState = false) {
     }
   };
   video.src = srcUrl;
+  loadSubtitles(row);
   video.playbackRate = video.defaultPlaybackRate = rate;
   video.onloadedmetadata = () => {
     applyResumeTime();
@@ -3871,7 +3966,7 @@ function currentMoments() {
   return Array.from({ length: 15 }, (_, k) => {
     const raw = hasExplicit ? momentTime(row, k + 1, d) : ((k + 0.5) * d / 15);
     const t = Math.min(Math.max(0, d - 0.1), Math.max(0, Number(raw) || 0));
-    return { no: k + 1, time: t, hasSprite: Boolean(row.sprite && getThumbAssetUrl(row)) };
+    return { no: k + 1, time: t };
   });
 }
 
@@ -3917,7 +4012,7 @@ function renderMomentsMenu() {
           ? `<div class="moment-thumb-sprite" style="background-image:url('${spriteUrl}');background-position:${momentCellPos(m.no)};"></div>`
           : `<div class="moment-thumb-empty" data-seek="${m.time}">${t('moments.play', { n: m.no, time: clock(m.time) })}</div>`;
         return `
-          <button type="button" class="moment-card ${isAct ? 'active' : ''}" data-moment-idx="${i}" onclick="selectMoment(${m.time}, ${m.no})">
+          <button type="button" class="moment-card ${isAct ? 'active' : ''}" onclick="selectMoment(${m.time}, ${m.no})">
             <div class="moment-thumb">${thumbBody}</div>
             <div class="moment-meta">
               <span class="moment-num">${t('moments.item', { n: m.no })}</span>
@@ -3980,6 +4075,7 @@ function selectMoment(timeSec, momentNo) {
 function toggleMomentsMenu() {
   const willOpen = !momentsMenu.classList.contains('open');
   $('settingsMenu').classList.remove('open');
+  subsMenu.classList.remove('open');
   momentsMenu.classList.toggle('open', willOpen);
   momentsBtn.classList.toggle('active-panel', willOpen);
   if (willOpen) renderMomentsMenu();
@@ -4036,7 +4132,6 @@ function renderLoop() {
   else $('abBtn').textContent = abLabel;
   $('abBtn').classList.toggle('on', loopA !== null);
   $('abBtn').classList.toggle('has-b', loopB !== null);
-  $('abBtn').dataset.abState = loopA === null ? 'off' : (loopB === null ? 'a' : 'ab');
   $('abResetBtn').style.display = loopA === null ? 'none' : 'inline-flex';
 }
 
@@ -4111,6 +4206,71 @@ function toggleTheater() {
 function togglePip() {
   if (document.pictureInPictureElement) document.exitPictureInPicture();
   else if (video.requestPictureInPicture) video.requestPictureInPicture().catch(err => console.warn('[pip]', err.name, err.message));
+}
+
+const subLabel = code => code === 'orig' ? t('subs.orig') : code.toUpperCase();
+const activeSubCode = () => (mergedRows[currentPlayingIndex]?.subs || []).some(s => s.code === subChoice) ? subChoice : 'off';
+
+function renderCues() {
+  const active = [...video.textTracks].find(track => track.mode === 'hidden');
+  $('cueText').replaceChildren(...[...active?.activeCues || []].map(cue => {
+    const line = document.createElement('div');
+    line.appendChild(document.createElement('span')).append(cue.getCueAsHTML());
+    return line;
+  }));
+}
+
+function applyCueStyle() {
+  const edgeRgb = CUE_RGB[cueStyle.color === 'black' ? 'white' : 'black'];
+  player.style.setProperty('--cue-bg', `rgb(${CUE_RGB[cueStyle.bg]} / ${cueStyle.opacity}%)`);
+  player.style.setProperty('--cue-color', `rgb(${CUE_RGB[cueStyle.color]})`);
+  player.style.setProperty('--cue-edge', CUE_EDGE[cueStyle.edge].map(e => `${e} rgb(${edgeRgb})`).join(', ') || 'none');
+  player.style.setProperty('--cue-size', CUE_SIZE[cueStyle.size]);
+  player.style.setProperty('--cue-space', cueStyle.size === 'huge' ? 'normal' : 'pre-line');
+}
+applyCueStyle();
+
+function loadSubtitles(row) {
+  video.querySelectorAll('track').forEach(el => { el.track.mode = 'disabled'; el.remove(); });
+  const subs = row.subs || [];
+  subs.forEach(s => {
+    const el = document.createElement('track');
+    el.kind = 'subtitles';
+    el.src = s.src;
+    if (s.code !== 'orig') el.srclang = s.code;
+    el.label = subLabel(s.code);
+    el.dataset.code = s.code;
+    el.addEventListener('load', renderCues);
+    el.track.addEventListener('cuechange', renderCues);
+    el.addEventListener('error', () => flash(t('flash.subsFailed', { name: subLabel(s.code) })));
+    video.appendChild(el);
+  });
+  $('ccBtn').hidden = !subs.length;
+  subsMenu.classList.remove('open');
+  applySubChoice();
+}
+
+function applySubChoice() {
+  const code = activeSubCode();
+  const shown = video.webkitDisplayingFullscreen || document.pictureInPictureElement === video ? 'showing' : 'hidden';
+  video.querySelectorAll('track').forEach(el => { el.track.mode = el.dataset.code === code ? shown : 'disabled'; });
+  renderCues();
+  $('ccBtn').classList.toggle('cc-on', code !== 'off');
+}
+
+video.textTracks.addEventListener('change', applySubChoice);
+for (const type of ['webkitbeginfullscreen', 'webkitendfullscreen', 'enterpictureinpicture', 'leavepictureinpicture']) video.addEventListener(type, applySubChoice);
+
+function renderSubsMenu() {
+  const codes = ['off', ...(mergedRows[currentPlayingIndex]?.subs || []).map(s => s.code)];
+  const active = activeSubCode();
+  subsMenu.innerHTML = `<div class="menu-title">${t('subs.title')}</div><div class="menu-pills">` +
+    codes.map(c => `<button type="button" class="menu-pill ${c === active ? 'active' : ''}" data-sub="${c}">${c === 'off' ? t('subs.off') : subLabel(c)}</button>`).join('') +
+    `</div><div class="menu-title cue-head">${t('cue.title')}<button type="button" class="menu-pill" data-cue-reset ${Object.keys(CUE_DEFAULTS).every(k => cueStyle[k] === CUE_DEFAULTS[k]) ? 'disabled' : ''}>${t('cue.reset')}</button></div><div class="cue-rows">` +
+    Object.entries(CUE_OPTIONS).map(([k, values]) => `<span>${t('cue.' + k)}</span><div class="menu-pills">` +
+      values.map(v => `<button type="button" class="menu-pill ${v === cueStyle[k] ? 'active' : ''}" data-cue="${k}" data-value="${v}">${k === 'opacity' ? v + '%' : t('cue.' + v)}</button>`).join('') +
+      '</div>').join('') +
+    '</div>';
 }
 
 function renderSettings() {
@@ -4196,8 +4356,33 @@ function handleSettingsAction(target) {
 $('settingsBtn').onclick = () => {
   momentsMenu.classList.remove('open');
   momentsBtn.classList.remove('active-panel');
+  subsMenu.classList.remove('open');
   renderSettings();
   $('settingsMenu').classList.toggle('open');
+};
+$('ccBtn').onclick = () => {
+  const willOpen = !subsMenu.classList.contains('open');
+  momentsMenu.classList.remove('open');
+  momentsBtn.classList.remove('active-panel');
+  $('settingsMenu').classList.remove('open');
+  if (willOpen) renderSubsMenu();
+  subsMenu.classList.toggle('open', willOpen);
+};
+subsMenu.onclick = e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  if (!b.dataset.sub) {
+    cueStyle = b.dataset.cue ? { ...cueStyle, [b.dataset.cue]: b.dataset.value } : { ...CUE_DEFAULTS };
+    store.set('subStyle', cueStyle);
+    applyCueStyle();
+    renderSubsMenu();
+    return;
+  }
+  subChoice = b.dataset.sub;
+  store.set('subs', subChoice);
+  applySubChoice();
+  flash(subChoice === 'off' ? t('flash.subsOff') : `${t('subs.title')}: ${subLabel(subChoice)}`);
+  renderSubsMenu();
 };
 momentsBtn.onclick = toggleMomentsMenu;
 $('settingsMenu').onclick = e => handleSettingsAction(e.target);
@@ -4215,7 +4400,8 @@ function wake() {
   player.classList.remove('idle');
   clearTimeout(idleTimer);
   idleTimer = setTimeout(() => {
-    if (!video.paused && !dragging && !$('settingsMenu').classList.contains('open') && !momentsMenu.classList.contains('open')) player.classList.add('idle');
+    if (!video.paused && !dragging && !$('settingsMenu').classList.contains('open') && !momentsMenu.classList.contains('open') &&
+        !subsMenu.classList.contains('open')) player.classList.add('idle');
   }, 2500);
 }
 player.addEventListener('pointermove', wake);
@@ -4340,6 +4526,10 @@ function runOverlayOrPlayAction() {
     $('settingsMenu').classList.remove('open');
     return;
   }
+  if (subsMenu.classList.contains('open')) {
+    subsMenu.classList.remove('open');
+    return;
+  }
   if (momentsMenu.classList.contains('open')) {
     momentsMenu.classList.remove('open');
     momentsBtn.classList.remove('active-panel');
@@ -4351,7 +4541,7 @@ function runOverlayOrPlayAction() {
 function isIgnoredSurfaceTarget(target) {
   if (!target || !(target instanceof Element)) return true;
   return Boolean(
-    target.closest('#controls, #seek, #settingsMenu, #momentsMenu, #closePlayerBtn, .ctl, button, input, select, .player-msg')
+    target.closest('#controls, #seek, #settingsMenu, #subsMenu, #momentsMenu, #closePlayerBtn, .ctl, button, input, select, .player-msg')
   );
 }
 
@@ -4425,7 +4615,6 @@ player.addEventListener('pointercancel', () => {
   activeTouchTrack = null;
 }, { passive: true });
 
-// Mouse: a single click waits 190 ms so it does not collide with the double-click fullscreen toggle.
 video.addEventListener('click', e => {
   if (ignoreNextMouseClickOnce || isTouchEvent(e)) {
     ignoreNextMouseClickOnce = false;
@@ -4459,7 +4648,6 @@ function releaseTipVideo() {
   if (tipVideo.getAttribute('src')) unloadVideo(tipVideo);
 }
 
-// With a sprite the tooltip shows the nearest moment cell, so no second decoder is opened for the same file.
 function loadTipVideo() {
   const row = mergedRows[currentPlayingIndex];
   const url = video.getAttribute('src');
@@ -4584,6 +4772,7 @@ function closePlayer(fromPopState = false) {
   momentsMenu.classList.remove('open');
   momentsBtn.classList.remove('active-panel');
   $('settingsMenu').classList.remove('open');
+  subsMenu.classList.remove('open');
   $('watchOverlay').classList.remove('open');
   document.documentElement.classList.remove('watching');
   if (sortMode === 'watched' || sortMode === 'unwatched') render();
@@ -4628,9 +4817,10 @@ function refreshWatchText() {
   syncVolume();
   if ($('settingsMenu').classList.contains('open')) renderSettings();
   if (momentsMenu.classList.contains('open')) renderMomentsMenu();
+  video.querySelectorAll('track').forEach(el => { el.label = subLabel(el.dataset.code); });
+  if (subsMenu.classList.contains('open')) renderSubsMenu();
 }
 
-// Re-renders text in place; filters, scroll position and the playing video are left untouched.
 function setLang(next) {
   if (next === lang) return;
   lang = next;

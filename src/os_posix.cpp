@@ -5,6 +5,7 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -78,18 +79,22 @@ std::int64_t mtime_ticks(const fs::path& p) {
 }
 
 fs::path find_program(const fs::path& root, const std::string& name) {
-  if (executable(root / name)) return root / name;
+  if (!root.empty() && executable(root / name)) return root / name;
   const char* path = std::getenv("PATH");
   std::string s = path ? path : "/usr/local/bin:/usr/bin:/bin";
   std::size_t start = 0;
   while (start <= s.size()) {
     std::size_t colon = s.find(':', start);
     std::string dir = s.substr(start, colon == std::string::npos ? std::string::npos : colon - start);
-    if (!dir.empty() && executable(fs::path(dir) / name)) return fs::path(dir) / name;
+    if (fs::path(dir).is_absolute() && executable(fs::path(dir) / name)) return fs::path(dir) / name;
     if (colon == std::string::npos) break;
     start = colon + 1;
   }
   return {};
+}
+
+fs::path system_program(const std::string& name) {
+  return find_program({}, name);
 }
 
 bool xlsx_extract(const fs::path& dir) {
@@ -146,7 +151,6 @@ void open_target(const std::string& target) {
     std::printf("Open manually: %s\n", target.c_str());
     return;
   }
-  // Double fork: init adopts xdg-open, so it never lingers as a zombie while the server runs.
   pid_t pid = fork();
   if (pid == 0) {
     if (fork() == 0) {
@@ -170,11 +174,46 @@ std::FILE* open_write(const fs::path& p) {
   return std::fopen(p.c_str(), "wb");
 }
 
+bool flush_to_disk(std::FILE* f) {
+  return std::fflush(f) == 0 && fsync(fileno(f)) == 0;
+}
+
 bool seek(std::FILE* f, std::uint64_t off) {
   return fseeko(f, off_t(off), SEEK_SET) == 0;
 }
 
-// Only interfaces holding an active default route (/proc/net/route: Destination 0, flags RTF_UP|RTF_GATEWAY).
+FileLock::FileLock(const fs::path& p) {
+  int fd = open(p.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+  if (fd < 0) return;
+  if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+    handle = fd;
+    return;
+  }
+  busy = errno == EWOULDBLOCK;
+  close(fd);
+}
+
+FileLock::~FileLock() {
+  if (held()) close(int(handle));
+}
+
+HwInfo hardware() {
+  HwInfo hw;
+  if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
+    char line[256];
+    unsigned long long kb;
+    while (std::fgets(line, sizeof line, f))
+      if (std::sscanf(line, "MemTotal: %llu kB", &kb) == 1) {
+        hw.ramMB = kb / 1024;
+        break;
+      }
+    std::fclose(f);
+  }
+  long n = sysconf(_SC_NPROCESSORS_ONLN);
+  hw.threads = n > 0 ? unsigned(n) : 0;
+  return hw;
+}
+
 std::vector<LanAddr> lan_ipv4() {
   std::set<std::string> gwIfaces;
   if (std::FILE* rt = std::fopen("/proc/net/route", "r")) {
@@ -201,7 +240,6 @@ std::vector<LanAddr> lan_ipv4() {
   return out;
 }
 
-// /etc/ufw/ufw.conf is readable without root, unlike "ufw status".
 void prepare_firewall(int port, const std::vector<LanAddr>& lan) {
   bool active = false;
   if (std::FILE* conf = std::fopen("/etc/ufw/ufw.conf", "r")) {
@@ -258,6 +296,12 @@ sock_t accept_conn(sock_t s) {
   return c;
 }
 
+std::uint32_t peer_ipv4(sock_t s) {
+  sockaddr_in a{};
+  socklen_t len = sizeof a;
+  return getpeername(int(s), reinterpret_cast<sockaddr*>(&a), &len) == 0 ? a.sin_addr.s_addr : 0;
+}
+
 long recv_some(sock_t s, char* buf, std::size_t len) {
   ssize_t n;
   while ((n = recv(int(s), buf, len, 0)) < 0 && errno == EINTR) {}
@@ -292,6 +336,24 @@ void wake_listener(int port) {
   a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   connect(s, reinterpret_cast<sockaddr*>(&a), sizeof a);
   close(s);
+}
+
+sock_t connect_loopback(int port, int recvTimeoutSec) {
+  int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (s < 0) return BAD_SOCK;
+  timeval tv{recvTimeoutSec, 0};
+  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(std::uint16_t(port));
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  int rc;
+  while ((rc = connect(s, reinterpret_cast<sockaddr*>(&a), sizeof a)) < 0 && errno == EINTR) {}
+  if (rc != 0) {
+    close(s);
+    return BAD_SOCK;
+  }
+  return s;
 }
 
 namespace {

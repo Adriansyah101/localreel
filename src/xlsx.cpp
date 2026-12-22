@@ -186,7 +186,6 @@ const XNode* find_first(const XNode& n, std::string_view name) {
   return nullptr;
 }
 
-// Old scanner order: activeTab, first visible, first, any with an existing rels target, sheet1.xml / sheetN.xml.
 fs::path resolve_sheet(const fs::path& dir) {
   auto exists = [&](const std::string& rel) {
     std::error_code ec;
@@ -315,15 +314,14 @@ std::vector<CatalogItem> parse_catalog(const fs::path& dir) {
       vals[col] = clean_inline(raw);
     }
     if (vals["C"].empty()) continue;
-    std::string folder = clean_inline(vals["B"]);
-    if (ieq(folder, "Total video")) continue;
+    if (ieq(vals["B"], "Total video")) continue;
     CatalogItem it;
     long long no;
     it.no = parse_int(vals["A"], no) ? no : (long long)items.size() + 1;
-    it.folder = folder;
-    it.title = clean_inline(vals["C"]);
-    it.origTitle = clean_inline(vals["D"]);
-    it.artist = clean_inline(vals["E"]);
+    it.folder = vals["B"];
+    it.title = vals["C"];
+    it.origTitle = vals["D"];
+    it.artist = vals["E"];
     items.push_back(std::move(it));
   }
   return items;
