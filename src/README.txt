@@ -3,7 +3,6 @@ LOCALREEL - README
 
 FOLDER CONTENTS
   localreel.exe         Program for Windows 10 (version 1803 or later) and Windows 11
-  localreel             Program for Linux (glibc 2.38 or later, e.g. Ubuntu 24.04, Debian 13)
   localreel.html        Catalog page template (required, do not rename)
   video_list.xlsx       Sample title catalog (optional)
   LICENSE               MIT license
@@ -11,8 +10,8 @@ FOLDER CONTENTS
   SHA256SUMS.txt        Checksums of these files, used by the update check
 
 SETUP
-  1. Copy localreel.exe (or localreel on Linux) and localreel.html into the main
-     folder of the video collection, next to the video subfolders.
+  1. Copy localreel.exe and localreel.html into the main folder of the video
+     collection, next to the video subfolders.
   2. Optional:
      - video_list.xlsx    Title catalog. The bundled file holds only two sample rows
                           (Sample Video 01 and 02); replace them with your own data.
@@ -76,17 +75,35 @@ USE ON WINDOWS
     localreel.exe sub --translate en
   If "Windows protected your PC" appears, choose "More info" and then "Run anyway".
 
-USE ON LINUX
-  ./localreel                  Text menu (scan uses the last disguise options)
-  ./localreel scan [--disguise LIST] | serve [--port 8080] | restore | sub [OPTIONS]
-  Reading .xlsx needs unzip or python3.
-
 AUTO SUBTITLES (OPTIONAL)
   localreel sub [--model MODEL] [--lang auto|CODE] [--translate CODE]
-                [--ollama-model NAME] [--force]
+                [--ollama-model NAME] [--force] [--auto-fallback] [--outdated]
+                [--profile NAME]
   localreel sub --fix ID --from MM:SS --to MM:SS [--model MODEL] [--lang auto|CODE]
                                Transcribes up to 30 seconds of one video again.
+  localreel sub --undo ID      Puts back the subtitles from before the last --fix.
+  localreel sub --redo ID --lang auto|CODE [--model MODEL] [--translate CODE]
+                [--ollama-model NAME] [--auto-fallback]
+                               Transcribes one whole video again and pins its language.
+  localreel sub --languages    Lists ID, subtitle language, pinned language,
+                               translations and Whisper version status per video.
+  localreel sub --export srt|ass [--force]
+                               Writes every subtitle track to subtitles-export\.
+  localreel sub --save-profile NAME OPTIONS
+                               Saves options under a name for --profile NAME.
+  localreel sub --profiles     Lists the profiles; --delete-profile NAME deletes one.
+  localreel sub --refilter [--dry-run]
+                               Removes saved cues without a letter or digit.
+  localreel sub --regenerate outdated|all [--model MODEL] [--lang auto|CODE]
+                 [--dry-run | --yes [--expect SHA-256]]
+                               Backs up subtitles of an older Whisper version and makes
+                               them again. --dry-run only lists them.
+  localreel sub --recover      Finishes or undoes interrupted changes of subtitles.
+  localreel sub --restore-regen ID
+                               Puts back all subtitle files from the newest backup.
   localreel sub --check        Shows RAM, CPU threads, NVIDIA GPU, tools and the verdict.
+  localreel sub --check-updates
+                               Compares the installed Whisper with the newest release.
   localreel sub --setup [--model MODEL] [--yes]
                                Downloads whisper-cli and a Whisper model into whisper\.
   Hardware check: 8 GB RAM, and an NVIDIA GPU with 3500 MB VRAM or more and a CUDA build
@@ -94,12 +111,21 @@ AUTO SUBTITLES (OPTIONAL)
   whisper-cli the CPU-only limits apply, also on a PC with an NVIDIA GPU. Other PCs get
   "Hardware does not meet minimum requirements for auto-subtitles" and nothing is started
   or downloaded. Whisper and Ollama are not bundled.
+  When nvidia-smi cannot be run, ends with an error or reports no valid VRAM size, sub
+  prints the reason and does not use the GPU. When it is not on PATH, which is normal
+  without an NVIDIA GPU, sub gives no warning and uses no GPU; sub --check then shows
+  "not detected (nvidia-smi not found on PATH)".
+  PCs with several NVIDIA GPUs have not been tested. sub reads only the GPU with the most
+  total VRAM and does not tell whisper-cli which one to use. whisper-cli may run on
+  another GPU with less VRAM; the hardware, model, driver and free VRAM checks may then
+  not apply.
   MODEL (the GUI lists only those this PC can run, marked ready or not downloaded):
     small           465.0 MB  any PC that passes the check
     medium          514.2 MB  3500 MB VRAM (GPU mode), or 15360 MB RAM and 8 threads
     large-v3       1031.1 MB  4000 MB VRAM (GPU mode), or 15360 MB RAM and 8 threads
     large-v3-turbo  547.4 MB  3800 MB VRAM (GPU mode), or 15360 MB RAM and 8 threads;
-                              cannot do --translate en
+                              cannot do --translate en, which needs small or medium
+                              (Ollama only does the other languages)
   A model that fits only the RAM limit runs on the CPU. A model is ready when its
   download file has the right size, or when another quantization of it is present (for
   example ggml-large-v3-q8_0.bin); the smallest such file is then used.
@@ -111,10 +137,13 @@ AUTO SUBTITLES (OPTIONAL)
   Automatic setup (sub --setup, or the Setup button in the GUI):
     - whisper.cpp b5907 from https://github.com/ggml-org/whisper.cpp/releases: the CUDA
       12.4 build (701.5 MB) in GPU mode with NVIDIA driver 551.61 or newer, otherwise
-      the CPU build (8.7 MB; 9.9 MB on Linux). The CPU build is the fallback when the
-      CUDA build fails. Only whisper-cli and its libraries are extracted.
+      the CPU build (8.7 MB). The CPU build is the fallback when the CUDA build fails.
+      Only whisper-cli and the libraries listed under Manual setup are extracted. If
+      one is missing from the archive, setup names it and installs nothing from it.
     - The model chosen with --model from https://huggingface.co/ggerganov/whisper.cpp,
-      even when another model is present. Without --model: small, when there is none yet.
+      even when another model is present. Without --model: the recommended one, when there
+      is none yet. That is the last model in the list above that this PC can run, so
+      large-v3-turbo where it fits; sub --check marks it.
     - The sizes and URLs are shown first; the download starts after "y" (--yes skips
       the question). Uses the system curl and tar, shows progress, resumes when run
       again after an interruption, and checks size and SHA-256. Files already present
@@ -124,8 +153,11 @@ AUTO SUBTITLES (OPTIONAL)
   Manual setup:
     1. Make a folder named whisper in the collection folder.
     2. whisper-cli: from https://github.com/ggml-org/whisper.cpp/releases copy
-       whisper-cli.exe and every .dll from whisper-bin-win-cuda-*-x64.zip (NVIDIA) or
-       whisper-bin-x64.zip (CPU) into whisper\. On Linux whisper-cli on PATH also works.
+       these files from whisper-bin-win-cuda-*-x64.zip (NVIDIA) or whisper-bin-x64.zip
+       (CPU) into whisper\: whisper-cli.exe, whisper.dll, ggml.dll, ggml-base.dll and
+       every ggml-cpu-*.dll; for NVIDIA also ggml-cuda.dll, cudart64_12.dll,
+       cublas64_12.dll and cublasLt64_12.dll (tested with b5907, CUDA 12.4).
+       A whisper-cli.exe on PATH also works.
     3. Model: put a multilingual ggml-*.bin from
        https://huggingface.co/ggerganov/whisper.cpp in whisper\, for example
        ggml-small.bin. The largest model file that this PC can run is used; *.en.bin
@@ -133,17 +165,106 @@ AUTO SUBTITLES (OPTIONAL)
     4. Only for --translate other than en: install Ollama (https://ollama.com), run
        "ollama pull qwen2.5:3b" (up to 4500 MB VRAM or CPU-only) or
        "ollama pull qwen2.5:7b" (more VRAM) and keep Ollama running.
-  Each video: FFmpeg extracts a temporary 16 kHz mono WAV (deleted afterwards),
-  whisper-cli detects the language and writes the original track. --translate en uses
-  Whisper translation; other codes (for example id) translate each line through Ollama
-  with the same timestamps. Videos that already have the files are skipped unless
-  --force is given. Every finished run rebuilds the catalog from the tracks present; after
-  Stop or after deleting a track by hand, the next sub or scan updates it.
+  Each video: FFmpeg extracts a temporary 16 kHz mono WAV (deleted afterwards), the spoken
+  language is decided from samples of it, and whisper-cli writes the original track.
+  --translate en uses Whisper translation; other codes (for example id) translate each
+  line through Ollama with the same timestamps. Videos that already have the files are
+  skipped unless --force is given. Every finished run rebuilds the catalog from the tracks
+  present; after Stop or after deleting a track by hand, the next sub or scan updates it.
+  In GPU mode up to 16 videos (64 MiB of WAV, about 35 minutes of audio) share one
+  whisper-cli run, so the model is loaded once. In CPU-only mode each video has its own
+  run. The subtitles of a batch are saved when the whole batch is finished: Stop loses the
+  batch in progress. If a batch fails, its videos are run one by one.
+  Free VRAM is checked before the run; too little gives a warning, and the run starts
+  anyway. When the GPU runs out of memory, sub asks once whether to continue with
+  large-v3-turbo (medium with --translate en), if that model needs less VRAM and is
+  downloaded. --auto-fallback continues without asking. The GUI cannot answer: the video
+  counts as failed and the log names the model to choose. Other errors never change the
+  model.
   Source language (the list in the GUI, or --lang CODE with a code that Whisper knows)
-  skips the detection and applies to every video of the run. Detection can pick a wrong
-  language when a video has little speech. The GUI has no --force: delete the .orig.vtt of
-  a video to redo it there. Whenever the original track is rebuilt, the old translations
-  of that video are deleted and only the language chosen for this run is made again.
+  skips the detection and applies to every video of the run without a pinned language.
+  Detection can still pick a wrong language when a video has little speech. The GUI has no
+  --force, but Redo video rebuilds one video. Whenever the original track is rebuilt, the
+  old translations of that video are deleted and only the language chosen for this run is
+  made again.
+  LANGUAGE DETECTION: with Auto-detect, sub takes 3 to 5 samples of up to 30 seconds (1
+  or 2 for a video under 3 minutes) from places that sound like speech, and one more
+  from a section where no speech or no clear language was found. A language is chosen
+  when it has more than 60% of the speech time found. Samples with less than 1 second of
+  speech are not counted; speech with a confidence below 0.5 counts as unclear. When no
+  language has more than 60%, the video is listed as failed and saved subtitles stay:
+  choose the language with --lang, or for one video with sub --redo <hash> --lang CODE.
+  When no sample holds speech, Whisper decides from the first 30 seconds.
+  LANGUAGE PER VIDEO: the log shows the language of each new track as (detected), (from
+  --lang) or (pinned). sub --languages lists it for every video, and the GUI shows it for
+  the video picked under Fix Subtitle Part. A track without a saved language is listed as
+  unknown. To correct one video: sub --redo <hash> --lang CODE, or pick the video and the
+  language under Fix Subtitle Part and press Redo video. Only that video is transcribed
+  again. Its subtitles are replaced, fixed parts included, its translations are deleted,
+  and Undo cannot bring them back. The language is then pinned for later runs, in
+  .thumbnails\languages.json. --lang auto (Auto-detect) removes the pin and detects again.
+  Order: the language given for exactly this video, the pin, for --fix the language saved
+  in the track, --lang of a run over all videos, detection. If languages.json is damaged,
+  sub stops with an error.
+  OUTDATED TRANSLATIONS: sub --languages marks a translation (outdated) when its original
+  track changed afterwards, and (unchecked) when it carries no fingerprint, as in older
+  versions. sub --translate CODE --outdated makes only missing and outdated translations
+  into CODE again. Unchecked ones stay. If a new translation fails, the old one stays.
+  WHISPER VERSION: a new track holds the block NOTE LocalReel-Whisper-Version: X.Y.Z with
+  the version of the local Whisper that made it; a translation through Ollama copies the
+  block of its original. Players, search and exports ignore it. Older tracks are not
+  changed. The block is left out, and the log says why, when the version is unknown or a
+  -dev build, when the whisper.dll next to whisper-cli was not seen in use, or when one of
+  the two files changed during the run. A fix keeps the block; if the part before the
+  first cue holds a damaged, second or misplaced block, the fix stops before it changes
+  anything. sub --languages compares the block with the local Whisper: Current, Outdated,
+  Newer, Legacy (no block) or Unknown (unreadable file, damaged block or unknown local
+  version). sub --regenerate outdated --dry-run counts the tracks per status and lists the
+  Outdated ones; all adds the Legacy ones. It changes no file. Without --dry-run the list
+  is shown and, after "y" (--yes skips the question), every listed video first gets a
+  checked backup; if one fails, nothing is changed. Then each video is transcribed and
+  only its original track is replaced. Translations stay and become outdated. If Whisper
+  fails, the result is empty or noise, or its version is not certain, the old track stays.
+  Run the same command again to continue a stopped run. It does not go with --profile.
+  The dry run shows the model and languages that a run would use and ends with [PLAN] and
+  a SHA-256, or with the reason why no run can start. --yes --expect SHA-256 runs only
+  that plan: if the scope, the tracks, the videos, the languages, the model or Whisper
+  changed, or a change was interrupted, nothing is done and the exit code is 3. Run the
+  dry run again then. The model is not hashed and videos only in parts, so a change inside
+  such a file that keeps its size and time can go unnoticed. If the model or Whisper
+  changes during a run, the run stops; if a video or its subtitles change, that video is
+  skipped or fails and keeps its files. The exit code is 1 then.
+  In the GUI, "Regenerate..." next to the source language on the Auto Subtitles page does
+  the same with the model and language chosen there. It first counts without changing
+  anything and then asks; Cancel is the default. "Include Legacy..." and "Only Outdated..."
+  count again for the other scope. "Make Again" runs exactly what was shown. When something
+  changed in between, nothing is done; press "Regenerate..." to scan again. "Stop" waits
+  until Whisper has ended and offers "Recover Now" when a change was interrupted. The last
+  message lists the backups.
+  sub --recover finishes or undoes an interrupted fix, undo, restore or regeneration and
+  transcribes nothing. Exit code 1 means that a video needs a manual check.
+  sub --restore-regen <hash> puts the original track, the translations and the undo step
+  back to the newest backup in .thumbnails\regen\ and deletes newer translations that it
+  does not hold. Backups are not deleted automatically. A damaged newest backup is refused,
+  and no older one is used. An interrupted regeneration or restore is finished or undone
+  at the start of the next sub. If that is impossible, the video is left alone with a
+  warning: check the tracks, then delete .thumbnails\regen\<hash>.tx.
+  PROFILES: sub --save-profile anime --model medium --lang ja --translate en saves these
+  options; sub --profile anime uses them. --model, --lang, --translate, --ollama-model,
+  --auto-fallback and --outdated can be saved. Options typed next to --profile win. A
+  name has up to 32 characters of a-z, 0-9, - and _. Profiles are kept in
+  .thumbnails\profiles.json; if it is damaged, commands with a profile stop with an
+  error. The GUI has no profiles.
+  PROGRESS: a run over all videos prints how many need work and, after each batch,
+  [PROGRESS] Video N/M with the estimated time left: the time spent so far, multiplied by
+  the video length still to do and divided by the length done. Lengths come from the last
+  scan. The estimate includes loading the model, so it is too high at first. When videos
+  failed, the run ends with a list of their IDs, names and reasons.
+  TIMES: a run ends with a [TIME] line. total_ms is the subtitle work without the hardware
+  check and the catalog update; extract_ms is FFmpeg, whisper_ms is whisper-cli with
+  loading the model and repeated runs, post_ms is reading, filtering and saving, ollama_ms
+  appears only when Ollama translated. Failed steps count too. The parts add up to less
+  than the total, because small steps and waiting for an answer are in none of them.
   whisper-cli runs with -mc 0 (no previous text as prompt), so it does not repeat one
   line through silence or noise. Garbage cues are removed: one character making up 60%
   or more of the letters (from 4 letters), or repeating 5 times in a row; spaces,
@@ -152,13 +273,43 @@ AUTO SUBTITLES (OPTIONAL)
   applies. Cues made only of tags such as [BLANK_AUDIO], [ Silence ] or *music* are
   removed; descriptions in parentheses stay. A cue of 5 words or fewer that lasts 20
   seconds or more is removed, unless it is in parentheses or repeats one syllable (Oh, oh,
-  oh); in scripts without spaces, 3 characters count as one word. A short line repeated
-  more than twice in a row keeps only its first two copies. The rules apply to the
-  original and the translated track. Cues that only repeat one syllable stay in a saved
-  track but count as non-speech here, except the vocal lines the 60% rule leaves out: a
+  oh); in scripts without spaces, 3 characters count as one word. Loops are then shortened
+  (see LOOPS). The rules apply to the original and the translated track. Cues that only
+  repeat one syllable, except the vocal lines the 60% rule leaves out, and the third and
+  later copies in a row of a short line can stay in a saved track but count as non-speech: a
   track of 10 cues or more with 75% or more of them removed or non-speech is noise (no
   speech, or a wrongly detected language) and is not saved, nor is a track with no cue
   left; sub --force deletes the old file.
+  LOOPS: people repeat themselves too, so a repeat is removed only when several signs
+  agree. Across cues, a pattern of 1 to 4 cues must come back without a break with the
+  same text: 3 rounds when its longest cue has 8 words or more, 6 rounds for 4 to 7
+  words, 8 for 2 or 3 words, 12 for a single word. The cues must also last equally long
+  in every round (within 20 ms) with at most 2 seconds between them, and a pattern of
+  several cues with fewer than 6 rounds must be faster than people speak. The first
+  round stays. Inside one cue, a phrase said 3 times in a row (8 words or more), 6 times
+  (4 to 7) or 12 times (2 or 3) is cut after its first round when punctuation shows
+  where it ends; a single repeated word inside a cue is never cut. The log names what
+  was removed, and why 3 or more rounds were kept.
+  CUE START: when whisper-cli supports word timing, a cue starts at its first word but
+  is not made shorter than 1 second for that. A cue whose first word comes after its own
+  end moves to that word and ends at the next cue at the latest; without room there it
+  uses the free time before the next cue, if any. No cue starts earlier than Whisper set it.
+  --translate en keeps the times of its own Whisper pass.
+  TIME CHECK: before new subtitles are written, every cue must end after it starts,
+  start no earlier than the cue before it, not overlap it and end within the audio. An
+  end that is too late is moved back. A cue without duration gets up to 1 second when
+  0.2 seconds are free. A cue after the end of the audio, one that ends before it
+  starts, one out of order and one without duration or room are removed. The log names
+  each one. When a wrong time is still left, nothing is written and the video is listed
+  as failed. --fix also checks the old cues of the track. --undo, --restore-regen and
+  --refilter never change a time; they only give a warning.
+  GAPS: a track can have a long gap although people speak there. With large-v3 and
+  whisper.cpp 1.9.6 this was seen when a 30-second window ended with a single closing
+  timestamp: whisper.cpp then skips the rest of the window (single_timestamp_ending in
+  its source). LocalReel does not fill such gaps by itself. Try sub --fix on the gap;
+  when it finds nothing, start a few seconds earlier or later or use another model, and
+  listen to the result, because Whisper can also invent a line. Or add the missing cues
+  to the .orig.vtt file by hand and run Scan once.
   After these rules long text is wrapped: up to 42 characters per line (18 for Japanese,
   Chinese and Korean) and two lines per cue. Longer text becomes several cues that share
   the time of the original cue by their number of characters. Breaks go after punctuation
@@ -188,17 +339,53 @@ AUTO SUBTITLES (OPTIONAL)
   to 30 seconds of a video that already has an .orig.vtt or .orig.skip. Times are
   minutes:seconds (02:35) or H:MM:SS; empty or malformed times, an end not after the
   start and parts over 30 seconds are refused with a message. Only that part is
-  extracted and transcribed with the same settings; the garbage, tag, long-phrase and
-  repeat rules apply, the noise rule does not. Every old cue that overlaps the part is
-  removed, also its piece outside the part, so pick a part that covers the whole wrong
-  line; cues outside stay unchanged. No speech found removes the old cues of the part.
-  Source language: the GUI list, else the language saved in the track, else detection.
+  extracted and transcribed with the same settings; the garbage, tag, long-phrase, loop,
+  cue start and time rules apply, the noise rule does not. Every old cue that overlaps the
+  part is removed, also its piece outside the part, so pick a part that covers the whole
+  wrong line; cues outside stay unchanged unless their time is wrong (see TIME CHECK). No
+  speech found removes the old cues of the part.
+  Source language: the GUI list, else the pinned language, else the language saved in the
+  track, else detection.
   Translated tracks are not changed. Temporary files are deleted also on failure. No
   sound filter is applied: in 30-second test parts, speech 15 to 25 dB quieter than
   normal was found without one, and the filters tested added invented lines.
-  Player: the CC button in the player controls picks Off, Original, EN, ID. It works
-  through the phone server and after Pick Folder; a page opened directly as a file
-  cannot load subtitle files.
+  UNDOING A FIX: sub --undo <hash> puts back the original track from before the last
+  --fix of that video, byte for byte. One step per video is kept in .thumbnails\undo\;
+  a failed fix or one that changes nothing keeps the old step. Undo is refused when the
+  track changed after the fix or the saved copy is damaged. Translated tracks are not
+  changed. sub --redo, --force and --refilter change the track, so Undo is refused after
+  them. When a file is in use by the player or phone server, the command ends with an
+  error; close it and run sub again. An interrupted fix or undo is finished or discarded
+  at the start of the next sub. If the files match neither side, that video is left alone
+  with a warning: check the track, then delete .thumbnails\undo\<hash>.stage or
+  <hash>.undo. Folder changes are flushed to the drive (tested on NTFS); a drive that
+  refuses this gives a warning, and a power failure may then need that manual check.
+  CLEANING SAVED TRACKS: sub --refilter removes cues without any letter or digit (such as
+  ...) from the saved original tracks, without Whisper or FFmpeg. Run it with --dry-run
+  first: that lists every cue that would go and writes nothing. The other filter rules
+  are not applied. All other bytes stay the same, wrong times included, a track without
+  such a cue is not written, and a track that loses all its cues keeps only its header.
+  Translated tracks are not changed, but are listed as outdated when their original
+  changed; one made by an older version without a fingerprint cannot be checked. Damaged
+  or locked files and videos with an unfinished fix or undo are left alone with a warning.
+  There is no undo step for this command: copy the .orig.vtt files from .thumbnails\
+  before you run it without --dry-run.
+  EXPORTING: sub --export srt (or ass) writes every saved track to subtitles-export\ with
+  the original folders and names, for example Artist\clip.ja.srt. The names are the
+  original ones also for disguised videos; delete the folder when they must stay hidden.
+  The original track has its language in the name, or orig when that is unknown or a
+  translation already uses it. When two videos differ only in their extension, it stays in
+  the name (clip.mp4.en.srt). Existing files that differ are kept; --force replaces them.
+  Outdated translations are exported with a warning. Damaged tracks and videos with an
+  unfinished fix or undo are skipped, and the command then ends with an error.
+  Player: the CC button in the player controls picks Off, Original or a translation by its
+  language name. It works through the phone server and after Pick Folder; a page opened
+  directly as a file cannot load subtitle files.
+  COPYING A TIME: the gear menu of the player has Copy time and Copy --fix command. The
+  command covers the A-B loop when it is on (up to 30 seconds), otherwise 10 seconds
+  before to 10 seconds after the current position. Use it with Paste under Fix Subtitle
+  Part, or in Command Prompt or PowerShell opened in the LocalReel folder. The page runs
+  nothing itself.
 
 PHONE SERVER
   Starting the server also opens the catalog in the browser on the PC.
@@ -215,6 +402,10 @@ PHONE SERVER
 CATALOG PAGE
   The ID / EN buttons in the top bar switch the page language. The choice is saved in
   the browser; by default the page follows the browser language.
+  Search subtitle text, above the videos, lets the search box also look in the subtitles.
+  Up to three matching lines per video are shown with time and language; click one to
+  play from there. It also works in a page opened directly as a file. A phrase that runs
+  over two cues is not found. After editing a .vtt file by hand run Scan once.
 
 SUPPORTED BROWSERS
   PC      Edge, Chrome, Firefox. Open localreel-active.html directly or through the
@@ -237,7 +428,7 @@ DISGUISE OPTIONS
   Original Names runs. Audio files are disguised but not listed in the catalog.
 
 UPDATES
-  Windows: at every start LocalReel asks GitHub once, in the background, whether a newer
+  At every start LocalReel asks GitHub once, in the background, whether a newer
   version exists. Nothing is shown when the PC is offline. The text at the top right
   shows the version and "Check for updates"; click it to check again. When a newer
   version exists it reads "Version X.Y.Z is available" and "Update". Click it, then:
@@ -246,26 +437,49 @@ UPDATES
                        restarts LocalReel.
     Later              Asks again at the next start.
     Skip this version  Stops asking for this version. Check for updates still shows it.
-  Linux: choose [4] Check for Updates in the menu and answer y. Start the program again
-  afterwards. Your account must be allowed to change the program folder.
   An update is refused while a job or the phone server runs. Videos, video_list.xlsx,
   daftar_video.xlsx, .thumbnails, whisper, README.txt and LICENSE are never changed.
   After an update run Scan & Open Catalog once so the catalog uses the new page.
   A release without SHA256SUMS.txt is not installed; download it by hand from
   https://github.com/Adriansyah101/localreel/releases
 
+  Whisper: at start LocalReel also reads the version of whisper-cli and compares it with
+  the newest whisper.cpp release. It asks GitHub at most once in 24 hours, or once an
+  hour after a failed check. When a newer release exists, the Auto Subtitles page shows
+  "Whisper X.Y.Z is available"; click it to open the release page or to skip that
+  version. "Check for updates" and localreel sub --check-updates ask at once and print
+  the full result. A failed check never means that Whisper is up to date.
+  The button to the left of Run on the Auto Subtitles page says "Check Whisper", or "View
+  Whisper Update" once a check has found a newer release. "Check Whisper" asks at once and
+  prints the full result in the log; "View Whisper Update" opens the release page in the
+  browser. The button is disabled while a check or a job of
+  "Regenerate..." runs.
+  LocalReel never downloads or replaces Whisper or a model because of this check. The
+  version is the one that the loaded whisper.dll reports; "Unknown" means that
+  whisper-cli gave no version number.
+  LocalReel was tested with whisper.cpp b5907 (version 1.9.6). To update by hand, first
+  back up the folder that holds whisper-cli.exe, then replace whisper-cli.exe and all its
+  DLLs together with the files of one ZIP. To go back, put the backup back.
+
 FILES CREATED BY THE PROGRAM
   .thumbnails\                 Previews, cache, manifest.json (record of original names),
                                manifest.json.bak (its previous version),
                                options.json (last disguise options and phone server token),
-                               sub.lock (lock held by scan, restore and sub; stays on Linux),
+                               sub.lock (lock held by scan, restore and sub),
+                               undo\ (saved track per video for sub --undo),
+                               regen\ (subtitle backups for sub --restore-regen),
                                *.vtt subtitles and *.skip markers from Auto Subtitles,
+                               subtitles.js (subtitle text for the search),
+                               languages.json (pinned languages),
+                               profiles.json (saved sub options),
                                update_skip.txt (version chosen with Skip this version),
+                               whisper_check.json (last Whisper version check),
                                update\ (temporary, only during an update)
   whisper\                     whisper-cli, its libraries and models downloaded by
                                sub --setup
+  subtitles-export\            Subtitle files written by sub --export
   localreel-active.html        The catalog opened in the browser
-  localreel.exe.old,           The previous version after an update on Windows, removed
+  localreel.exe.old,           The previous version after an update, removed
   localreel.html.old           at the next start
 
 IMPORTANT
@@ -287,7 +501,6 @@ LOCALREEL - PETUNJUK
 
 ISI FOLDER
   localreel.exe         Program untuk Windows 10 (versi 1803 ke atas) dan Windows 11
-  localreel             Program untuk Linux (glibc 2.38 ke atas, misalnya Ubuntu 24.04, Debian 13)
   localreel.html        Template halaman katalog (wajib, jangan diganti namanya)
   video_list.xlsx       Contoh format katalog judul (opsional)
   LICENSE               Lisensi MIT
@@ -295,8 +508,8 @@ ISI FOLDER
   SHA256SUMS.txt        Checksum file-file ini, dipakai pengecekan pembaruan
 
 PEMASANGAN
-  1. Salin localreel.exe (atau localreel di Linux) dan localreel.html ke folder
-     utama koleksi video, sejajar dengan subfolder video.
+  1. Salin localreel.exe dan localreel.html ke folder utama koleksi video,
+     sejajar dengan subfolder video.
   2. Opsional:
      - video_list.xlsx    Katalog judul. File bawaan hanya berisi dua baris contoh
                           (Sample Video 01 dan 02); ganti dengan data koleksi sendiri.
@@ -360,17 +573,35 @@ PEMAKAIAN DI WINDOWS
     localreel.exe sub --translate en
   Jika muncul peringatan "Windows protected your PC", pilih "More info" lalu "Run anyway".
 
-PEMAKAIAN DI LINUX
-  ./localreel                  Menu teks (scan memakai opsi penyamaran terakhir)
-  ./localreel scan [--disguise LIST] | serve [--port 8080] | restore | sub [OPSI]
-  Membaca .xlsx butuh unzip atau python3.
-
 SUBTITLE OTOMATIS (OPSIONAL)
   localreel sub [--model MODEL] [--lang auto|KODE] [--translate KODE]
-                [--ollama-model NAMA] [--force]
+                [--ollama-model NAMA] [--force] [--auto-fallback] [--outdated]
+                [--profile NAMA]
   localreel sub --fix ID --from MM:SS --to MM:SS [--model MODEL] [--lang auto|KODE]
                                Mentranskripsi ulang paling lama 30 detik dari satu video.
+  localreel sub --undo ID      Mengembalikan subtitle dari sebelum --fix terakhir.
+  localreel sub --redo ID --lang auto|KODE [--model MODEL] [--translate KODE]
+                [--ollama-model NAMA] [--auto-fallback]
+                               Mentranskripsi ulang satu video utuh dan menetapkan bahasanya.
+  localreel sub --languages    Menampilkan ID, bahasa subtitle, bahasa tetap,
+                               terjemahan, dan status versi Whisper per video.
+  localreel sub --export srt|ass [--force]
+                               Menulis semua track subtitle ke subtitles-export\.
+  localreel sub --save-profile NAMA OPSI
+                               Menyimpan opsi dengan nama untuk --profile NAMA.
+  localreel sub --profiles     Menampilkan profil; --delete-profile NAMA menghapus satu.
+  localreel sub --refilter [--dry-run]
+                               Membuang cue tersimpan yang tanpa huruf atau angka.
+  localreel sub --regenerate outdated|all [--model MODEL] [--lang auto|KODE]
+                 [--dry-run | --yes [--expect SHA-256]]
+                               Mencadangkan subtitle dari versi Whisper yang lebih lama
+                               lalu membuatnya ulang. --dry-run hanya menampilkannya.
+  localreel sub --recover      Menyelesaikan atau membatalkan perubahan yang terputus.
+  localreel sub --restore-regen ID
+                               Mengembalikan semua file subtitle dari backup terbaru.
   localreel sub --check        Menampilkan RAM, thread CPU, GPU NVIDIA, tool, dan hasil cek.
+  localreel sub --check-updates
+                               Membandingkan Whisper terpasang dengan rilis terbaru.
   localreel sub --setup [--model MODEL] [--yes]
                                Mengunduh whisper-cli dan model Whisper ke whisper\.
   Cek spek: RAM 8 GB, dan GPU NVIDIA dengan VRAM 3500 MB ke atas serta whisper-cli build
@@ -378,13 +609,23 @@ SUBTITLE OTOMATIS (OPSIONAL)
   mode CPU yang berlaku, juga di PC dengan GPU NVIDIA. PC lain mendapat pesan "Hardware
   does not meet minimum requirements for auto-subtitles" dan tidak ada proses atau
   unduhan. Whisper dan Ollama tidak dibundel.
+  Bila nvidia-smi tidak bisa dijalankan, berakhir dengan error, atau tidak melaporkan
+  ukuran VRAM yang valid, sub menampilkan alasannya dan tidak memakai GPU. Bila
+  nvidia-smi tidak ada di PATH, yang wajar di PC tanpa GPU NVIDIA, sub tidak memberi
+  peringatan dan tidak memakai GPU; sub --check lalu menampilkan
+  "not detected (nvidia-smi not found on PATH)".
+  PC dengan beberapa GPU NVIDIA belum diuji. sub hanya membaca GPU dengan total VRAM
+  terbesar dan tidak memberi tahu whisper-cli GPU mana yang dipakai. whisper-cli bisa
+  berjalan di GPU lain dengan VRAM lebih kecil; pemeriksaan spek, model, driver, dan VRAM
+  bebas saat itu mungkin tidak berlaku.
   MODEL (GUI hanya menampilkan yang sanggup dijalankan PC ini, bertanda ready atau not
   downloaded):
     small           465.0 MB  semua PC yang lolos cek spek
     medium          514.2 MB  VRAM 3500 MB (mode GPU), atau RAM 15360 MB dan 8 thread
     large-v3       1031.1 MB  VRAM 4000 MB (mode GPU), atau RAM 15360 MB dan 8 thread
     large-v3-turbo  547.4 MB  VRAM 3800 MB (mode GPU), atau RAM 15360 MB dan 8 thread;
-                              tidak bisa --translate en
+                              tidak bisa --translate en, yang butuh small atau medium
+                              (Ollama hanya untuk bahasa lain)
   Model yang hanya memenuhi batas RAM dijalankan di CPU. Model dianggap ready bila file
   unduhannya berukuran tepat, atau bila ada kuantisasi lain dari model yang sama
   (misalnya ggml-large-v3-q8_0.bin); file terkecil di antaranya yang dipakai.
@@ -397,10 +638,14 @@ SUBTITLE OTOMATIS (OPSIONAL)
   Pemasangan otomatis (sub --setup, atau tombol Setup di GUI):
     - whisper.cpp b5907 dari https://github.com/ggml-org/whisper.cpp/releases: build
       CUDA 12.4 (701.5 MB) di mode GPU dengan driver NVIDIA 551.61 ke atas, selain itu
-      build CPU (8.7 MB; 9.9 MB di Linux). Build CPU menjadi cadangan bila build CUDA
-      gagal. Hanya whisper-cli dan library-nya yang diekstrak.
+      build CPU (8.7 MB). Build CPU menjadi cadangan bila build CUDA gagal.
+      Hanya whisper-cli dan library di daftar Pemasangan manual yang diekstrak. Bila
+      ada yang hilang dari arsip, setup menyebut namanya dan tidak memasang apa pun
+      dari arsip itu.
     - Model pilihan --model dari https://huggingface.co/ggerganov/whisper.cpp, walaupun
-      model lain sudah ada. Tanpa --model: small, bila belum ada model sama sekali.
+      model lain sudah ada. Tanpa --model: model yang direkomendasikan, bila belum ada
+      model sama sekali. Itu model terakhir di daftar di atas yang sanggup dijalankan PC
+      ini, jadi large-v3-turbo bila cukup; sub --check menandainya.
     - Ukuran dan URL ditampilkan dulu; unduhan dimulai setelah "y" (--yes melewati
       pertanyaan). Memakai curl dan tar bawaan sistem, menampilkan progres, melanjutkan
       unduhan bila dijalankan lagi setelah terputus, dan memeriksa ukuran serta SHA-256.
@@ -410,8 +655,11 @@ SUBTITLE OTOMATIS (OPSIONAL)
   Pemasangan manual:
     1. Buat folder bernama whisper di folder koleksi.
     2. whisper-cli: dari https://github.com/ggml-org/whisper.cpp/releases salin
-       whisper-cli.exe dan semua file .dll dari whisper-bin-win-cuda-*-x64.zip (NVIDIA)
-       atau whisper-bin-x64.zip (CPU) ke whisper\. Di Linux whisper-cli di PATH juga bisa.
+       file ini dari whisper-bin-win-cuda-*-x64.zip (NVIDIA) atau whisper-bin-x64.zip
+       (CPU) ke whisper\: whisper-cli.exe, whisper.dll, ggml.dll, ggml-base.dll dan
+       semua ggml-cpu-*.dll; untuk NVIDIA juga ggml-cuda.dll, cudart64_12.dll,
+       cublas64_12.dll dan cublasLt64_12.dll (diuji dengan b5907, CUDA 12.4).
+       whisper-cli.exe di PATH juga bisa.
     3. Model: taruh ggml-*.bin multibahasa dari
        https://huggingface.co/ggerganov/whisper.cpp di whisper\, misalnya
        ggml-small.bin. File model terbesar yang sanggup dijalankan PC ini yang dipakai;
@@ -419,17 +667,114 @@ SUBTITLE OTOMATIS (OPSIONAL)
     4. Hanya untuk --translate selain en: pasang Ollama (https://ollama.com), jalankan
        "ollama pull qwen2.5:3b" (VRAM sampai 4500 MB atau mode CPU saja) atau
        "ollama pull qwen2.5:7b" (VRAM lebih besar), dan biarkan Ollama tetap berjalan.
-  Tiap video: FFmpeg mengekstrak WAV sementara 16 kHz mono (dihapus setelahnya),
-  whisper-cli mendeteksi bahasa dan menulis track asli. --translate en memakai mode
-  terjemah Whisper; kode lain (misalnya id) menerjemahkan tiap baris lewat Ollama dengan
-  timestamp yang sama. Video yang sudah punya file dilewati kecuali memakai --force.
-  Setiap run yang selesai membangun ulang katalog dari track yang ada; setelah Stop atau
-  setelah track dihapus manual, sub atau scan berikutnya memperbaruinya.
+  Tiap video: FFmpeg mengekstrak WAV sementara 16 kHz mono (dihapus setelahnya), bahasa
+  ucapan ditentukan dari beberapa sampelnya, lalu whisper-cli menulis track asli.
+  --translate en memakai mode terjemah Whisper; kode lain (misalnya id) menerjemahkan tiap
+  baris lewat Ollama dengan timestamp yang sama. Video yang sudah punya file dilewati
+  kecuali memakai --force. Setiap run yang selesai membangun ulang katalog dari track yang
+  ada; setelah Stop atau setelah track dihapus manual, sub atau scan berikutnya
+  memperbaruinya.
+  Di mode GPU, sampai 16 video (64 MiB WAV, sekitar 35 menit audio) memakai satu proses
+  whisper-cli, jadi model hanya dimuat sekali. Di mode CPU tiap video punya proses
+  sendiri. Subtitle satu batch disimpan setelah seluruh batch selesai: Stop menghilangkan
+  batch yang sedang berjalan. Bila batch gagal, videonya diproses satu per satu.
+  VRAM bebas diperiksa sebelum run; bila kurang, muncul peringatan dan run tetap dimulai.
+  Bila memori GPU habis, sub bertanya sekali apakah lanjut dengan large-v3-turbo (medium
+  untuk --translate en), jika model itu butuh VRAM lebih sedikit dan sudah diunduh.
+  --auto-fallback melanjutkan tanpa bertanya. GUI tidak bisa menjawab: video dihitung
+  gagal dan log menyebut model yang perlu dipilih. Error lain tidak pernah mengganti
+  model.
   Source language (daftar di GUI, atau --lang CODE dengan kode yang dikenal Whisper)
-  melewati deteksi bahasa dan berlaku untuk semua video dalam run itu. Deteksi bisa salah
-  pada video yang sedikit ucapannya. GUI tidak punya --force: hapus .orig.vtt sebuah video
-  untuk mengulangnya dari GUI. Setiap kali track asli dibuat ulang, terjemahan lama video
-  itu dihapus dan hanya bahasa yang dipilih pada run itu yang dibuat lagi.
+  melewati deteksi bahasa dan berlaku untuk semua video dalam run itu yang tidak punya
+  bahasa tetap. Deteksi masih bisa salah pada video yang sedikit ucapannya. GUI tidak punya
+  --force, tetapi Redo video membuat ulang satu video. Setiap kali track asli dibuat
+  ulang, terjemahan lama video itu dihapus dan hanya bahasa yang dipilih pada run itu
+  yang dibuat lagi.
+  DETEKSI BAHASA: dengan Auto-detect, sub mengambil 3 sampai 5 sampel paling lama 30
+  detik (1 atau 2 untuk video di bawah 3 menit) dari bagian yang terdengar seperti
+  ucapan, dan satu sampel lagi dari bagian yang tidak berisi ucapan atau bahasanya tidak
+  jelas. Bahasa dipilih bila mengisi lebih dari 60% waktu ucapan yang ditemukan. Sampel
+  dengan ucapan kurang dari 1 detik tidak dihitung; ucapan dengan keyakinan di bawah 0.5
+  dihitung sebagai tidak jelas. Bila tidak ada bahasa yang melebihi 60%, video dicatat
+  gagal dan subtitle yang tersimpan tidak diubah: pilih bahasanya dengan --lang, atau
+  untuk satu video dengan sub --redo <hash> --lang KODE. Bila tidak ada sampel yang
+  berisi ucapan, Whisper menentukan dari 30 detik pertama.
+  BAHASA PER VIDEO: log menampilkan bahasa tiap track baru sebagai (detected) hasil
+  deteksi, (from --lang), atau (pinned) bahasa tetap. sub --languages menampilkannya untuk
+  semua video, dan GUI menampilkannya untuk video yang dipilih di Fix Subtitle Part. Track
+  tanpa bahasa tersimpan ditulis unknown. Untuk membetulkan satu video: sub --redo <hash>
+  --lang KODE, atau pilih video dan bahasanya di Fix Subtitle Part lalu tekan Redo video.
+  Hanya video itu yang ditranskripsi ulang. Subtitle-nya diganti, termasuk bagian yang
+  sudah diperbaiki, terjemahannya dihapus, dan Undo tidak bisa mengembalikannya. Bahasa itu
+  lalu menjadi bahasa tetap untuk run berikutnya, disimpan di .thumbnails\languages.json.
+  --lang auto (Auto-detect) menghapus bahasa tetap dan mendeteksi lagi. Urutannya: bahasa
+  yang diberikan khusus untuk video itu, bahasa tetap, untuk --fix bahasa yang tersimpan di
+  track, --lang pada run semua video, lalu deteksi. Bila languages.json rusak, sub berhenti
+  dengan pesan error.
+  TERJEMAHAN USANG: sub --languages menandai terjemahan (outdated) bila track aslinya
+  berubah sesudah terjemahan dibuat, dan (unchecked) bila tidak ada sidik jarinya, seperti
+  pada versi lama. sub --translate KODE --outdated hanya membuat terjemahan ke KODE yang
+  belum ada dan yang usang. Yang (unchecked) dibiarkan. Bila terjemahan baru gagal, yang
+  lama tetap ada.
+  VERSI WHISPER: track baru berisi blok NOTE LocalReel-Whisper-Version: X.Y.Z dengan versi
+  Whisper lokal yang membuatnya; terjemahan lewat Ollama menyalin blok dari track aslinya.
+  Pemutar, pencarian, dan ekspor mengabaikannya. Track lama tidak diubah. Blok ini tidak
+  ditulis, dan log menyebut alasannya, bila versinya tidak diketahui atau build -dev, bila
+  whisper.dll di sebelah whisper-cli tidak terlihat dipakai, atau bila salah satu dari dua
+  file itu berubah selama run. Fix mempertahankan blok ini; bila bagian sebelum cue
+  pertama berisi blok yang rusak, ganda, atau salah tempat, Fix berhenti sebelum mengubah
+  apa pun. sub --languages membandingkan blok ini dengan Whisper lokal: Current (sama),
+  Outdated (lebih lama), Newer (lebih baru), Legacy (tanpa blok), atau Unknown (file tidak
+  terbaca, blok rusak, atau versi lokal tidak diketahui). sub --regenerate outdated
+  --dry-run menghitung track per status dan menampilkan yang Outdated; all menambah yang
+  Legacy. Tidak ada file yang diubah. Tanpa --dry-run, daftar itu ditampilkan dan, setelah
+  "y" (--yes melewati pertanyaan), semua video di daftar dicadangkan dulu dan diperiksa;
+  bila satu backup gagal, tidak ada yang diubah. Lalu tiap video ditranskripsi dan hanya
+  track aslinya yang diganti. Terjemahan tetap ada dan menjadi outdated. Bila Whisper
+  gagal, hasilnya kosong atau noise, atau versinya tidak pasti, track lama tetap dipakai.
+  Jalankan perintah yang sama untuk melanjutkan. Tidak bisa dipakai bersama --profile.
+  Dry run menampilkan model dan bahasa yang akan dipakai, lalu diakhiri [PLAN] dan SHA-256,
+  atau alasan mengapa run tidak bisa dimulai. --yes --expect SHA-256 hanya menjalankan
+  rencana itu: bila cakupan, track, video, bahasa, model, atau Whisper berubah, atau ada
+  perubahan yang terputus, tidak ada yang dilakukan dan kode keluarnya 3. Jalankan dry run
+  lagi. Model tidak di-hash dan video hanya sebagian, jadi perubahan di dalam file itu yang
+  mempertahankan ukuran dan waktunya bisa tidak terlihat. Bila model atau Whisper berubah
+  selama run, run berhenti; bila video atau subtitlenya berubah, video itu dilewati atau
+  gagal dan filenya tetap. Kode keluarnya 1.
+  Di GUI, "Regenerate..." di sebelah bahasa sumber pada halaman Auto Subtitles melakukan
+  hal yang sama dengan model dan bahasa yang dipilih di sana. Program menghitung dulu
+  tanpa mengubah apa pun, lalu bertanya; Cancel adalah pilihan bawaan. "Include Legacy..."
+  dan "Only Outdated..." menghitung ulang untuk cakupan lain. "Make Again" menjalankan
+  persis yang ditampilkan. Bila ada yang berubah di antaranya, tidak ada yang dikerjakan;
+  tekan "Regenerate..." untuk memindai ulang. "Stop" menunggu sampai Whisper benar-benar
+  berhenti dan menawarkan "Recover Now" bila ada perubahan yang terputus. Pesan terakhir
+  mencantumkan backup.
+  sub --recover menyelesaikan atau membatalkan fix, undo, restore, atau regenerasi yang
+  terputus dan tidak mentranskripsi apa pun. Kode keluar 1 berarti ada video yang perlu
+  diperiksa manual.
+  sub --restore-regen <hash> mengembalikan track asli, terjemahan, dan langkah undo ke
+  backup terbaru di .thumbnails\regen\ dan menghapus terjemahan baru yang tidak ada di
+  backup itu. Backup tidak dihapus otomatis. Backup terbaru yang rusak ditolak, dan backup
+  yang lebih lama tidak dipakai. Regenerasi atau restore yang terputus diselesaikan atau
+  dibatalkan di awal sub berikutnya. Bila tidak bisa, video itu dibiarkan dengan
+  peringatan: periksa track-nya, lalu hapus .thumbnails\regen\<hash>.tx.
+  PROFIL: sub --save-profile anime --model medium --lang ja --translate en menyimpan opsi
+  itu; sub --profile anime memakainya. Yang bisa disimpan: --model, --lang, --translate,
+  --ollama-model, --auto-fallback, dan --outdated. Opsi yang diketik bersama --profile
+  lebih diutamakan. Nama paling panjang 32 karakter dari a-z, 0-9, - dan _. Profil disimpan
+  di .thumbnails\profiles.json; bila rusak, perintah yang memakai profil berhenti dengan
+  pesan error. GUI tidak punya profil.
+  PROGRES: run semua video menampilkan berapa video yang perlu dikerjakan dan, setelah tiap
+  batch, [PROGRESS] Video N/M dengan perkiraan sisa waktu: waktu yang sudah terpakai dikali
+  durasi video yang tersisa, dibagi durasi yang sudah selesai. Durasi diambil dari scan
+  terakhir. Waktu memuat model ikut dihitung, jadi perkiraan awal terlalu tinggi. Bila ada
+  video yang gagal, run berakhir dengan daftar ID, nama, dan alasannya.
+  WAKTU: run berakhir dengan baris [TIME]. total_ms adalah pekerjaan subtitle tanpa cek
+  spek dan pembaruan katalog; extract_ms adalah FFmpeg, whisper_ms adalah whisper-cli
+  termasuk memuat model dan run ulang, post_ms adalah membaca, memfilter, dan menyimpan,
+  ollama_ms hanya muncul bila Ollama menerjemahkan. Langkah yang gagal ikut dihitung.
+  Jumlah bagiannya lebih kecil dari total, karena langkah kecil dan waktu menunggu jawaban
+  tidak masuk bagian mana pun.
   whisper-cli dijalankan dengan -mc 0 (tanpa teks sebelumnya sebagai prompt) agar tidak
   mengulang satu baris terus di bagian diam atau berisik. Cue sampah dibuang: satu
   karakter mengisi 60% atau lebih dari hurufnya (mulai 4 huruf), atau berulang 5 kali
@@ -439,13 +784,48 @@ SUBTITLE OTOMATIS (OPSIONAL)
   [BLANK_AUDIO], [ Silence ] atau *music* dibuang; keterangan dalam tanda kurung (...)
   tetap disimpan. Cue berisi 5 kata atau kurang yang berdurasi 20 detik atau lebih
   dibuang, kecuali isinya dalam tanda kurung atau mengulang satu suku kata (Oh, oh, oh);
-  pada aksara tanpa spasi, 3 karakter dihitung satu kata. Baris pendek yang berulang lebih
-  dari dua kali berturut-turut hanya disimpan dua kali. Aturan ini berlaku untuk track
-  asli maupun terjemahan. Cue yang hanya mengulang satu suku kata tetap disimpan, tetapi
-  dihitung sebagai bukan ucapan di sini, kecuali baris vokal yang dikecualikan dari aturan
-  60%: track berisi 10 cue atau lebih dengan 75% atau lebih cue dibuang atau bukan ucapan
-  dianggap noise (tanpa ucapan, atau bahasa salah terdeteksi) dan tidak disimpan, begitu
-  pula track yang tidak tersisa cue-nya; sub --force menghapus file lamanya.
+  pada aksara tanpa spasi, 3 karakter dihitung satu kata. Loop lalu dipendekkan (lihat
+  LOOP). Aturan ini berlaku untuk track asli maupun terjemahan. Cue yang hanya mengulang
+  satu suku kata, kecuali baris vokal yang dikecualikan dari aturan 60%, serta salinan
+  ketiga dan seterusnya dari baris pendek yang berulang berturut-turut bisa tetap disimpan
+  tetapi dihitung sebagai bukan ucapan: track berisi 10 cue atau lebih dengan 75% atau
+  lebih cue dibuang atau bukan ucapan dianggap noise (tanpa ucapan, atau bahasa salah
+  terdeteksi) dan tidak disimpan, begitu pula track yang tidak tersisa cue-nya; sub
+  --force menghapus file lamanya.
+  LOOP: orang juga bisa mengulang ucapannya, jadi pengulangan hanya dibuang bila
+  beberapa tanda cocok. Antar cue, pola 1 sampai 4 cue harus berulang tanpa jeda dengan
+  teks yang sama: 3 putaran bila cue terpanjangnya berisi 8 kata atau lebih, 6 putaran
+  untuk 4 sampai 7 kata, 8 untuk 2 atau 3 kata, 12 untuk satu kata. Durasi cue juga
+  harus sama di tiap putaran (selisih paling besar 20 ms) dengan jarak antar cue paling
+  lama 2 detik, dan pola beberapa cue dengan kurang dari 6 putaran harus lebih cepat
+  dari kecepatan bicara orang. Putaran pertama tetap disimpan. Di dalam satu cue, frasa
+  yang diucapkan 3 kali berturut-turut (8 kata atau lebih), 6 kali (4 sampai 7) atau 12
+  kali (2 atau 3) dipotong setelah putaran pertama bila tanda baca menunjukkan akhirnya;
+  satu kata yang berulang di dalam satu cue tidak pernah dipotong. Log menyebut apa yang
+  dibuang, dan alasan bila 3 putaran atau lebih dipertahankan.
+  AWAL CUE: bila whisper-cli mendukung waktu per kata, cue dimulai pada kata pertamanya,
+  tetapi tidak dipendekkan menjadi kurang dari 1 detik karena itu. Cue yang kata
+  pertamanya baru terdengar setelah cue itu berakhir dipindah ke kata tersebut dan
+  berakhir paling lambat di cue berikutnya; bila di sana tidak ada ruang, cue memakai
+  waktu kosong sebelum cue berikutnya, bila ada. Tidak ada cue yang dimulai lebih awal
+  dari waktu Whisper. --translate en memakai waktu dari proses Whisper-nya sendiri.
+  PEMERIKSAAN WAKTU: sebelum subtitle baru ditulis, setiap cue harus berakhir setelah
+  dimulai, tidak dimulai sebelum cue di depannya, tidak menimpanya, dan berakhir di
+  dalam audio. Akhir yang terlalu lambat dimajukan. Cue tanpa durasi mendapat paling
+  lama 1 detik bila ada 0.2 detik yang kosong. Cue setelah akhir audio, cue yang
+  berakhir sebelum dimulai, cue yang salah urutan, dan cue tanpa durasi maupun ruang
+  dibuang. Log menyebut semuanya satu per satu. Bila masih ada waktu yang salah, tidak
+  ada yang ditulis dan video dicatat gagal. --fix juga memeriksa cue lama di track itu.
+  --undo, --restore-regen, dan --refilter tidak pernah mengubah waktu; ketiganya hanya
+  memberi peringatan.
+  CELAH: track bisa memiliki celah panjang walaupun ada ucapan di sana. Pada large-v3
+  dengan whisper.cpp 1.9.6 ini terlihat saat jendela 30 detik berakhir dengan satu
+  timestamp penutup: whisper.cpp lalu melewati sisa jendela itu (single_timestamp_ending
+  di kode sumbernya). LocalReel tidak mengisi celah ini sendiri. Coba sub --fix pada
+  celah itu; bila tidak ada hasil, mulai beberapa detik lebih awal atau lebih lambat
+  atau pakai model lain, dan dengarkan hasilnya, karena Whisper juga bisa mengarang
+  baris. Atau tambahkan cue yang hilang ke file .orig.vtt secara manual, lalu jalankan
+  Scan sekali.
   Setelah aturan ini teks panjang dibungkus: paling banyak 42 karakter per baris (18 untuk
   bahasa Jepang, Mandarin dan Korea) dan dua baris per cue. Teks yang lebih panjang dipecah
   menjadi beberapa cue yang membagi waktu cue asli menurut jumlah karakternya. Pemotongan
@@ -478,17 +858,54 @@ SUBTITLE OTOMATIS (OPSIONAL)
   Waktu ditulis menit:detik (02:35) atau J:MM:DD; waktu kosong atau salah format, waktu
   selesai yang tidak setelah waktu mulai, dan bagian lebih dari 30 detik ditolak dengan
   pesan. Hanya bagian itu yang diekstrak dan ditranskripsi dengan pengaturan yang sama;
-  aturan sampah, tag, frasa panjang dan pengulangan berlaku, aturan noise tidak. Semua
-  cue lama yang beririsan dengan bagian itu dihapus, termasuk potongannya di luar
+  aturan sampah, tag, frasa panjang, loop, awal cue dan waktu berlaku, aturan noise tidak.
+  Semua cue lama yang beririsan dengan bagian itu dihapus, termasuk potongannya di luar
   bagian, jadi pilih bagian yang mencakup seluruh baris yang salah; cue di luar bagian
-  tidak berubah. Bila tidak ada ucapan, cue lama bagian itu dihapus. Bahasa sumber:
-  daftar di GUI, lalu bahasa yang tersimpan di track, lalu deteksi. Track terjemahan
+  tidak berubah kecuali waktunya salah (lihat PEMERIKSAAN WAKTU). Bila tidak ada ucapan,
+  cue lama bagian itu dihapus. Bahasa sumber: daftar di GUI, bahasa tetap, bahasa yang
+  tersimpan di track, lalu deteksi. Track terjemahan
   tidak diubah. File sementara dihapus juga saat gagal. Tidak ada filter suara: pada
   potongan uji 30 detik, ucapan 15 sampai 25 dB lebih pelan dari normal tertangkap tanpa
   filter, dan filter yang diuji menambah baris karangan.
-  Pemutar: tombol CC di kontrol pemutar memilih Mati, Asli, EN, ID. Berfungsi lewat
-  server HP dan setelah Pilih Folder; halaman yang dibuka langsung sebagai file tidak
-  bisa memuat file subtitle.
+  MEMBATALKAN PERBAIKAN: sub --undo <hash> mengembalikan track asli dari sebelum --fix
+  terakhir video itu, sama persis per byte. Satu langkah per video disimpan di
+  .thumbnails\undo\; perbaikan yang gagal atau tidak mengubah apa pun mempertahankan
+  langkah lama. Undo ditolak bila track berubah setelah perbaikan atau salinan simpanan
+  rusak. sub --redo, --force, dan --refilter mengubah track, jadi Undo ditolak sesudahnya.
+  Track terjemahan tidak diubah. Bila file sedang dipakai pemutar atau server HP,
+  perintah berakhir dengan error; tutup dulu lalu jalankan sub lagi. Perbaikan atau undo
+  yang terputus diselesaikan atau dibuang di awal sub berikutnya. Bila file tidak cocok
+  dengan kedua sisi, video itu dibiarkan dengan peringatan: periksa track-nya, lalu hapus
+  .thumbnails\undo\<hash>.stage atau <hash>.undo. Perubahan folder di-flush ke drive
+  (diuji di NTFS); drive yang menolaknya memberi peringatan, dan mati listrik di tengah
+  proses mungkin perlu pemeriksaan manual itu.
+  MEMBERSIHKAN TRACK TERSIMPAN: sub --refilter membuang cue tanpa huruf atau angka (seperti
+  ...) dari track asli yang sudah tersimpan, tanpa Whisper atau FFmpeg. Jalankan dulu dengan
+  --dry-run: semua cue yang akan dibuang ditampilkan dan tidak ada yang ditulis. Aturan
+  filter lain tidak dipakai. Byte lainnya tetap sama, termasuk waktu yang salah (diberi
+  peringatan), track tanpa cue seperti itu tidak ditulis ulang, dan track yang kehilangan
+  semua cue hanya menyisakan header. Track terjemahan tidak diubah, tetapi ditandai usang
+  bila track aslinya berubah; terjemahan dari versi lama tanpa sidik jari tidak bisa
+  diperiksa. File yang rusak atau terkunci dan video dengan perbaikan atau undo yang belum
+  selesai dibiarkan dengan peringatan. Perintah ini tidak punya langkah undo: salin file
+  .orig.vtt dari .thumbnails\ sebelum menjalankannya tanpa --dry-run.
+  EKSPOR: sub --export srt (atau ass) menulis semua track tersimpan ke subtitles-export\
+  dengan folder dan nama asli, misalnya Artis\klip.ja.srt. Namanya tetap nama asli walaupun
+  videonya disamarkan; hapus folder itu bila nama harus tetap tersembunyi. Track asli
+  memakai bahasanya di nama file, atau orig bila bahasanya tidak diketahui atau sudah dipakai
+  terjemahan. Bila dua video hanya berbeda ekstensi, ekstensinya tetap ada di nama
+  (klip.mp4.en.srt). File yang sudah ada dan isinya berbeda dipertahankan; --force
+  menggantinya. Terjemahan usang ikut diekspor dengan peringatan. Track rusak dan video
+  dengan perbaikan atau undo yang belum selesai dilewati, lalu perintah berakhir dengan
+  error.
+  Pemutar: tombol CC di kontrol pemutar memilih Mati, Asli, atau terjemahan menurut nama
+  bahasanya. Berfungsi lewat server HP dan setelah Pilih Folder; halaman yang dibuka
+  langsung sebagai file tidak bisa memuat file subtitle.
+  MENYALIN WAKTU: menu roda gigi di pemutar punya Salin waktu dan Salin perintah --fix.
+  Perintahnya mencakup loop A-B bila aktif (paling lama 30 detik), selain itu 10 detik
+  sebelum sampai 10 detik sesudah posisi sekarang. Pakai dengan tombol Paste di Fix
+  Subtitle Part, atau di Command Prompt atau PowerShell yang dibuka di folder LocalReel.
+  Halaman ini sendiri tidak menjalankan apa pun.
 
 SERVER HP
   Menjalankan server juga membuka katalog di browser PC.
@@ -506,6 +923,11 @@ SERVER HP
 HALAMAN KATALOG
   Tombol ID / EN di bilah atas mengganti bahasa halaman. Pilihan disimpan di browser;
   bawaannya mengikuti bahasa browser.
+  Cari isi subtitle, di atas daftar video, membuat kotak pencarian juga mencari di dalam
+  subtitle. Paling banyak tiga baris yang cocok per video ditampilkan dengan waktu dan
+  bahasanya; klik untuk memutar dari situ. Berfungsi juga di halaman yang dibuka langsung
+  sebagai file. Frasa yang terbagi di dua cue tidak ditemukan. Setelah mengubah file .vtt
+  dengan tangan, jalankan Scan sekali.
 
 BROWSER YANG DIDUKUNG
   PC      Edge, Chrome, Firefox. Buka localreel-active.html langsung atau lewat
@@ -528,7 +950,7 @@ OPSI PENYAMARAN
   Restore Original Names dijalankan. File audio disamarkan tetapi tidak tampil di katalog.
 
 PEMBARUAN
-  Windows: setiap kali dibuka, LocalReel bertanya sekali ke GitHub di latar belakang
+  Setiap kali dibuka, LocalReel bertanya sekali ke GitHub di latar belakang
   apakah ada versi baru. Bila PC sedang offline, tidak ada yang ditampilkan. Teks di
   kanan atas menampilkan versi dan "Check for updates"; klik untuk mengecek lagi. Bila
   ada versi baru, teksnya menjadi "Version X.Y.Z is available" dan "Update". Klik, lalu:
@@ -538,26 +960,50 @@ PEMBARUAN
     Later              Ditanyakan lagi saat dibuka berikutnya.
     Skip this version  Versi ini tidak ditawarkan lagi. Check for updates tetap
                        menampilkannya.
-  Linux: pilih [4] Check for Updates di menu lalu jawab y. Jalankan program lagi
-  sesudahnya. Akun Anda harus boleh mengubah folder program.
   Pembaruan ditolak selama ada pekerjaan atau server HP berjalan. Video, video_list.xlsx,
   daftar_video.xlsx, .thumbnails, whisper, README.txt dan LICENSE tidak pernah diubah.
   Sesudah pembaruan, jalankan Scan & Open Catalog sekali agar katalog memakai halaman baru.
   Rilis tanpa SHA256SUMS.txt tidak dipasang; unduh manual dari
   https://github.com/Adriansyah101/localreel/releases
 
+  Whisper: saat dibuka, LocalReel juga membaca versi whisper-cli dan membandingkannya
+  dengan rilis whisper.cpp terbaru. GitHub ditanya paling sering sekali dalam 24 jam, atau
+  sekali per jam sesudah pengecekan gagal. Bila ada rilis baru, halaman Auto Subtitles
+  menampilkan "Whisper X.Y.Z is available"; klik untuk membuka halaman rilis atau melewati
+  versi itu. "Check for updates" dan localreel sub --check-updates langsung bertanya dan
+  menampilkan hasil lengkap. Pengecekan yang gagal tidak pernah berarti Whisper sudah
+  terbaru.
+  Tombol di kiri Run pada halaman Auto Subtitles bertuliskan "Check Whisper", atau "View
+  Whisper Update" setelah pengecekan menemukan rilis baru. "Check Whisper" langsung bertanya
+  dan menampilkan hasil lengkap di log; "View Whisper Update" membuka halaman rilis di
+  browser. Tombol ini nonaktif selama pengecekan atau pekerjaan
+  "Regenerate..." berjalan.
+  LocalReel tidak pernah mengunduh atau mengganti Whisper maupun model karena pengecekan
+  ini. Versi yang tampil adalah versi yang dilaporkan whisper.dll yang dimuat; "Unknown"
+  berarti whisper-cli tidak memberi nomor versi.
+  LocalReel diuji dengan whisper.cpp b5907 (versi 1.9.6). Untuk memperbarui sendiri,
+  cadangkan dulu folder yang berisi whisper-cli.exe, lalu ganti whisper-cli.exe dan semua
+  DLL-nya sekaligus dengan file dari satu ZIP. Untuk kembali, pulihkan cadangan itu.
+
 FILE YANG DIBUAT PROGRAM
   .thumbnails\                 Pratinjau, cache, manifest.json (catatan nama asli),
                                manifest.json.bak (versi sebelumnya),
                                options.json (opsi penyamaran terakhir dan token server HP),
-                               sub.lock (kunci selama scan, restore dan sub; di Linux tetap ada),
+                               sub.lock (kunci selama scan, restore dan sub),
+                               undo\ (track simpanan per video untuk sub --undo),
+                               regen\ (backup subtitle untuk sub --restore-regen),
                                subtitle *.vtt dan penanda *.skip dari Auto Subtitles,
+                               subtitles.js (teks subtitle untuk pencarian),
+                               languages.json (bahasa tetap),
+                               profiles.json (opsi sub yang disimpan),
                                update_skip.txt (versi yang dipilih lewat Skip this version),
+                               whisper_check.json (pengecekan versi Whisper terakhir),
                                update\ (sementara, hanya selama pembaruan)
   whisper\                     whisper-cli, library, dan model yang diunduh
                                sub --setup
+  subtitles-export\            File subtitle dari sub --export
   localreel-active.html        Katalog yang dibuka di browser
-  localreel.exe.old,           Versi sebelumnya setelah pembaruan di Windows, dihapus saat
+  localreel.exe.old,           Versi sebelumnya setelah pembaruan, dihapus saat
   localreel.html.old           program dibuka berikutnya
 
 PENTING

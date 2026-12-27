@@ -9,7 +9,7 @@ if not defined VER (
   exit /b 1
 )
 if not exist "..\localreel.exe" (
-  echo [ERROR] localreel.exe not found. Run build.bat and build.sh first.
+  echo [ERROR] localreel.exe not found. Run build.bat first.
   exit /b 1
 )
 set "GOT="
@@ -20,9 +20,9 @@ if not "!GOT!"=="LocalReel %VER%" (
 )
 if not exist "%OUT%" mkdir "%OUT%"
 if errorlevel 1 exit /b 1
-for %%F in ("..\localreel.exe" "..\localreel" "..\localreel.html" "..\LICENSE" "README.txt") do (
+for %%F in ("..\localreel.exe" "..\localreel.html" "..\LICENSE" "README.txt") do (
   if not exist %%F (
-    echo [ERROR] %%~nxF not found. Run build.bat and build.sh first.
+    echo [ERROR] %%~nxF not found. Run build.bat first.
     exit /b 1
   )
   copy /y %%F "%OUT%\" >nul || (
@@ -47,7 +47,7 @@ if exist "%SUMS%" (
   echo [ERROR] Could not replace SHA256SUMS.txt.
   exit /b 1
 )
-for %%F in (localreel.exe localreel localreel.html LICENSE README.txt video_list.xlsx) do (
+for %%F in (localreel.exe localreel.html LICENSE README.txt video_list.xlsx) do (
   set "H="
   for /f "skip=1 delims=" %%H in ('certutil -hashfile "%OUT%\%%F" SHA256') do if not defined H set "H=%%H"
   set "H=!H: =!"
@@ -62,7 +62,7 @@ for %%F in (localreel.exe localreel localreel.html LICENSE README.txt video_list
 )
 set "N=0"
 if exist "%SUMS%" for /f "usebackq delims=" %%L in ("%SUMS%") do set /a N+=1
-if not "!N!"=="6" (
+if not "!N!"=="5" (
   echo [ERROR] Could not write SHA256SUMS.txt.
   exit /b 1
 )

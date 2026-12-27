@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -55,6 +56,8 @@ void open_target(const std::string& target);
 std::FILE* open_read(const fs::path& p);
 std::FILE* open_write(const fs::path& p);
 bool flush_to_disk(std::FILE* f);
+bool sync_dir(const fs::path& dir);
+std::error_code last_error();
 bool seek(std::FILE* f, std::uint64_t off);
 HwInfo hardware();
 

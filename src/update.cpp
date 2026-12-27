@@ -1,26 +1,21 @@
 #include <chrono>
 #include <cstdio>
-#include <cstring>
+#include <ctime>
 #include <exception>
+#include <stdexcept>
 #include <thread>
 
-#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#else
-#include <cerrno>
-#include <unistd.h>
-#endif
 
 #include "core.hpp"
-
-#ifdef LOCALREEL_UPDATES
 
 namespace {
 
 constexpr const char* API_URL = "https://api.github.com/repos/Adriansyah101/localreel/releases/latest";
+constexpr const char* WHISPER_API_URL = "https://api.github.com/repos/ggml-org/whisper.cpp/releases/latest";
 constexpr const char* USER_AGENT = "LocalReel-Updater";
 constexpr std::uint64_t MAX_BYTES = 16ull << 20;
 constexpr int MAX_REDIRECTS = 3;
@@ -29,13 +24,11 @@ constexpr const char* STAGE_DIR = "update";
 constexpr const char* SKIP_FILE = "update_skip.txt";
 constexpr const char* HOSTS[] = {"github.com", "api.github.com", "objects.githubusercontent.com",
                                  "release-assets.githubusercontent.com"};
-#ifdef _WIN32
 constexpr const char* BIN_NAME = "localreel.exe";
-constexpr bool KEEP_OLD = true;
-#else
-constexpr const char* BIN_NAME = "localreel";
-constexpr bool KEEP_OLD = false;
-#endif
+constexpr const char* WHISPER_FILE = "whisper_check.json";
+constexpr std::string_view WHISPER_VERSION_PREFIX = "whisper.cpp version: ";
+constexpr DWORD VERSION_LIMIT_MS = 10000;
+constexpr std::int64_t RECHECK_SEC = 24 * 3600, RETRY_SEC = 3600;
 
 constexpr bool parse_semver(std::string_view s, unsigned (&v)[3]) {
   if (!s.empty() && s[0] == 'v') s.remove_prefix(1);
@@ -229,17 +222,11 @@ Net fetch(const fs::path& curl, std::string url, int maxSec, const fs::path& dir
 }
 
 fs::path self_path() {
-#ifdef _WIN32
   std::wstring buf(32768, L'\0');
   DWORD n = GetModuleFileNameW(nullptr, buf.data(), DWORD(buf.size()));
   if (n == 0 || n >= buf.size()) return {};
   buf.resize(n);
   return buf;
-#else
-  std::error_code ec;
-  fs::path p = fs::read_symlink("/proc/self/exe", ec);
-  return ec ? fs::path() : p;
-#endif
 }
 
 fs::path old_path(const fs::path& p) {
@@ -249,7 +236,6 @@ fs::path old_path(const fs::path& p) {
 }
 
 bool move_file(const fs::path& from, const fs::path& to, std::string& err) {
-#ifdef _WIN32
   for (int attempt = 1;; attempt++) {
     if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
     DWORD e = GetLastError();
@@ -259,23 +245,13 @@ bool move_file(const fs::path& from, const fs::path& to, std::string& err) {
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
   }
-#else
-  std::error_code ec;
-  if (fs::exists(to, ec) || ec) {
-    err = ec ? ec.message() : "the destination already exists";
-    return false;
-  }
-  if (std::rename(from.c_str(), to.c_str()) == 0) return true;
-  err = std::strerror(errno);
-  return false;
-#endif
 }
 
 struct Move {
   fs::path staged, target;
 };
 
-bool swap_in(const std::vector<Move>& moves, bool keepOld) {
+bool swap_in(const std::vector<Move>& moves) {
   std::vector<std::pair<fs::path, fs::path>> done;
   std::string err;
   bool ok = true;
@@ -306,12 +282,6 @@ bool swap_in(const std::vector<Move>& moves, bool keepOld) {
     }
     return false;
   }
-  if (!keepOld)
-    for (const Move& m : moves) {
-      std::error_code ec;
-      fs::remove(old_path(m.target), ec);
-      if (ec) warn("Cannot remove " + u8s(old_path(m.target).filename()) + " (" + ec.message() + "); delete it yourself.");
-    }
   return true;
 }
 
@@ -335,14 +305,6 @@ bool install(const fs::path& curl, const fs::path& root, const UpdateRelease& r)
     std::printf("[ERROR] Cannot find the LocalReel program file.\n");
     return false;
   }
-#ifndef _WIN32
-  if (access(root.c_str(), W_OK) != 0) {
-    std::printf("[ERROR] This folder cannot be changed by your account, so LocalReel cannot update itself. Download "
-                "version %s from %s and replace %s and %s yourself.\n",
-                r.version.c_str(), RELEASES_URL, BIN_NAME, TEMPLATE_HTML);
-    return false;
-  }
-#endif
   fs::path thumbs = root / THUMB_DIR;
   fs::create_directories(thumbs);
   os::FileLock lock(thumbs / SUB_LOCK);
@@ -385,9 +347,6 @@ bool install(const fs::path& curl, const fs::path& root, const UpdateRelease& r)
     std::printf("[ERROR] The downloaded files do not match SHA256SUMS.txt.\n");
     return false;
   }
-#ifndef _WIN32
-  fs::permissions(newBin, fs::perms(0755), fs::perm_options::replace);
-#endif
   os::RunResult probe = os::run({u8s(newBin), "--version"}, os::Capture::Stdout);
   if (probe.code != 0 || trimmed(probe.out) != "LocalReel " + r.version) {
     std::printf("[ERROR] The downloaded program does not start on this computer or reports another version.\n");
@@ -405,7 +364,7 @@ bool install(const fs::path& curl, const fs::path& root, const UpdateRelease& r)
   }
   std::printf("[INFO] Installing version %s...\n", r.version.c_str());
   std::fflush(stdout);
-  return swap_in({{newBin, self}, {newHtml, html}}, KEEP_OLD);
+  return swap_in({{newBin, self}, {newHtml, html}});
 }
 
 UpdateCheck check(const fs::path& curl, int maxSec, UpdateRelease& r, std::string& detail) {
@@ -423,6 +382,185 @@ UpdateCheck check(const fs::path& curl, int maxSec, UpdateRelease& r, std::strin
   if (compare_semver(r.ver, cur) <= 0) return UpdateCheck::Current;
   detail = parse_assets(j, r);
   return detail.empty() ? UpdateCheck::Newer : UpdateCheck::Failed;
+}
+
+struct Handle {
+  HANDLE h = nullptr;
+  Handle() = default;
+  Handle(const Handle&) = delete;
+  Handle& operator=(const Handle&) = delete;
+  ~Handle() {
+    if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h);
+  }
+};
+
+struct StartAttributes {
+  std::vector<char> buf;
+  LPPROC_THREAD_ATTRIBUTE_LIST list = nullptr;
+  bool ok = false;
+  StartAttributes(HANDLE (&inherited)[2], HANDLE& job) {
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 2, 0, &size);
+    buf.resize(size);
+    auto* l = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buf.data());
+    if (!InitializeProcThreadAttributeList(l, 2, 0, &size)) return;
+    list = l;
+    ok = UpdateProcThreadAttribute(l, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, sizeof inherited, nullptr, nullptr) &&
+         UpdateProcThreadAttribute(l, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof job, nullptr, nullptr);
+  }
+  StartAttributes(const StartAttributes&) = delete;
+  StartAttributes& operator=(const StartAttributes&) = delete;
+  ~StartAttributes() {
+    if (list) DeleteProcThreadAttributeList(list);
+  }
+};
+
+// os::run waits without a limit. Closing the job, also when LocalReel exits, ends whisper-cli and anything it started.
+std::string version_output(const fs::path& cli, std::string& out) {
+  SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+  Handle rd, wr, nul, job, process, thread;
+  nul.h = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+  job.h = CreateJobObjectW(nullptr, nullptr);
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+  li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if (nul.h == INVALID_HANDLE_VALUE || !job.h || !SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &li, sizeof li) ||
+      !CreatePipe(&rd.h, &wr.h, &sa, 0) || !SetHandleInformation(rd.h, HANDLE_FLAG_INHERIT, 0))
+    return "whisper-cli could not be prepared: " + os::last_error().message();
+  HANDLE inherited[2] = {nul.h, wr.h};
+  StartAttributes attrs(inherited, job.h);
+  if (!attrs.ok) return "whisper-cli could not be prepared: " + os::last_error().message();
+  STARTUPINFOEXW si{};
+  si.StartupInfo.cb = sizeof si;
+  si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  si.StartupInfo.hStdInput = nul.h;
+  si.StartupInfo.hStdOutput = wr.h;
+  si.StartupInfo.hStdError = nul.h;
+  si.lpAttributeList = attrs.list;
+  std::wstring cmd = L"\"" + cli.wstring() + L"\" --version";
+  PROCESS_INFORMATION pi{};
+  // The child takes over the error mode; without it a missing DLL would open a system message at every start of the GUI.
+  UINT mode = SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+  BOOL ok = CreateProcessW(cli.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
+                           nullptr, &si.StartupInfo, &pi);
+  std::error_code ec = os::last_error();
+  SetErrorMode(mode);
+  if (!ok) return "whisper-cli could not be started: " + ec.message();
+  process.h = pi.hProcess;
+  thread.h = pi.hThread;
+  if (WaitForSingleObject(process.h, VERSION_LIMIT_MS) != WAIT_OBJECT_0)
+    return "whisper-cli --version gave no answer within " + std::to_string(VERSION_LIMIT_MS / 1000) + " s and was stopped";
+  DWORD code = 1, ready = 0, got = 0;
+  GetExitCodeProcess(process.h, &code);
+  if (code != 0) {
+    char hex[16];
+    std::snprintf(hex, sizeof hex, "0x%08lX", code);
+    return std::string("whisper-cli --version ended with exit code ") + hex;
+  }
+  // Only what is already in the pipe: a program started elsewhere at the same moment can still hold its other end open.
+  char buf[256];
+  if (PeekNamedPipe(rd.h, nullptr, 0, nullptr, &ready, nullptr) && ready && ReadFile(rd.h, buf, sizeof buf, &got, nullptr)) out.assign(buf, got);
+  return {};
+}
+
+bool parse_whisper_version(std::string_view s, WhisperVersion& v) {
+  if (s.ends_with('\n')) s.remove_suffix(1);
+  if (s.ends_with('\r')) s.remove_suffix(1);
+  if (!s.starts_with(WHISPER_VERSION_PREFIX)) return false;
+  s.remove_prefix(WHISPER_VERSION_PREFIX.size());
+  std::string text(s);
+  bool dev = s.ends_with("-dev");
+  if (dev) s.remove_suffix(4);
+  if (s.starts_with('v') || !parse_semver(s, v.ver)) return false;
+  v.known = true;
+  v.dev = dev;
+  v.text = std::move(text);
+  return true;
+}
+
+struct WhisperRecord {
+  std::string latest, skip;
+  std::int64_t checked = 0, failed = 0;
+};
+
+WhisperRecord read_whisper_record(const fs::path& root) {
+  WhisperRecord r;
+  fs::path p = root / THUMB_DIR / WHISPER_FILE;
+  if (!fs::exists(p)) return r;
+  Json j;
+  bool ok = json_parse(read_file(p), j) && j.kind == Json::Obj;
+  unsigned ver[3]{};
+  auto version = [&](const char* key) {
+    std::string s = j.str(key);
+    ok = ok && (s.empty() || parse_semver(s, ver));
+    return s;
+  };
+  auto when = [&](const char* key) {
+    const Json* t = j.get(key);
+    ok = ok && t && t->kind == Json::Num && t->n >= 0 && t->n < 1e12;
+    return ok ? std::int64_t(t->n) : 0;
+  };
+  r.latest = version("latest");
+  r.checked = when("checked");
+  r.failed = when("failed");
+  r.skip = version("skip");
+  if (!ok || (r.checked && r.latest.empty()))
+    throw std::runtime_error(std::string(THUMB_DIR) + "/" + WHISPER_FILE + " is damaged and is not used");
+  return r;
+}
+
+void write_whisper_record(const fs::path& root, const WhisperRecord& r) {
+  std::string o = "{\n  \"latest\": ";
+  json_str(o, r.latest);
+  o += ",\n  \"checked\": " + std::to_string(r.checked) + ",\n  \"failed\": " + std::to_string(r.failed) + ",\n  \"skip\": ";
+  json_str(o, r.skip);
+  fs::create_directories(root / THUMB_DIR);
+  write_atomic(root / THUMB_DIR / WHISPER_FILE, o + "\n}\n");
+}
+
+std::string store_whisper_record(const fs::path& root, const WhisperRecord& r) {
+  try {
+    write_whisper_record(root, r);
+  } catch (const std::exception& e) {
+    return e.what();
+  }
+  return {};
+}
+
+// A time in the future means that the clock was changed, so it does not hold back a check.
+bool within(std::int64_t then, std::int64_t now, std::int64_t span) {
+  return then > 0 && then <= now && now - then < span;
+}
+
+WhisperCheck compare_whisper(const WhisperVersion& local, const std::string& latest) {
+  if (!local.known) return WhisperCheck::LocalUnknown;
+  unsigned v[3]{};
+  parse_semver(latest, v);
+  int c = compare_semver(local.ver, v);
+  return c < 0 ? WhisperCheck::Newer : c > 0 ? WhisperCheck::Ahead : local.dev ? WhisperCheck::DevBuild : WhisperCheck::Current;
+}
+
+bool fetch_whisper_latest(int maxSec, WhisperUpdate& u) {
+  u.result = WhisperCheck::Failed;
+  fs::path curl = os::system_program("curl");
+  if (curl.empty()) {
+    u.detail = "curl was not found on this computer";
+    return false;
+  }
+  std::string body;
+  Net n = fetch(curl, WHISPER_API_URL, maxSec, {}, {}, body, u.detail);
+  if (n == Net::Offline) u.result = WhisperCheck::Offline;
+  if (n == Net::Limited) u.result = WhisperCheck::Limited;
+  if (n != Net::Ok) return false;
+  Json j;
+  UpdateRelease r;
+  u.detail = json_parse(body, j) ? parse_head(body, j, r) : "the answer from GitHub is not valid";
+  if (u.detail.empty()) {
+    u.latest = r.version;
+    return true;
+  }
+  std::string tag = j.str("tag_name");
+  if (!tag.empty() && !parse_semver(tag, r.ver)) u.result = WhisperCheck::BadTag;
+  return false;
 }
 
 }
@@ -497,38 +635,99 @@ void update_skip(const fs::path& root, const std::string& version) {
   write_atomic(root / THUMB_DIR / SKIP_FILE, version + "\n");
 }
 
-#ifndef _WIN32
-int update_menu(const fs::path& root) {
-  std::printf("[INFO] Checking for updates...\n");
-  std::fflush(stdout);
-  UpdateRelease r;
-  std::string detail;
-  UpdateCheck c = update_check(15, r, detail);
-  if (c == UpdateCheck::Current) {
-    std::printf("[INFO] LocalReel %s is the newest version.\n", LOCALREEL_VERSION);
-    return 0;
-  }
-  if (c != UpdateCheck::Newer) {
-    std::printf("[ERROR] %s\n", update_problem(c, detail).c_str());
-    return 1;
-  }
-  std::printf("[INFO] LocalReel %s is available (this is %s). Your videos, lists and subtitles are not changed.\n",
-              r.version.c_str(), LOCALREEL_VERSION);
-  std::printf("Update now? [y/N]: ");
-  std::fflush(stdout);
-  char line[16];
-  if (!std::fgets(line, sizeof line, stdin) || (line[0] != 'y' && line[0] != 'Y')) {
-    std::printf("[INFO] Not updated.\n");
-    return 0;
-  }
-  if (!update_install(root, r)) {
-    std::printf("[ERROR] Update failed; see the messages above.\n");
-    return 1;
-  }
-  std::printf("[DONE] Updated to v%s. Start LocalReel again, then run Scan & Open Catalog once to use the new catalog page.\n",
-              r.version.c_str());
-  return 0;
+WhisperVersion whisper_version(const fs::path& cli) {
+  WhisperVersion v;
+  std::string out;
+  v.problem = version_output(cli, out);
+  if (v.problem.empty() && !parse_whisper_version(out, v)) v.problem = "whisper-cli --version did not answer with a version number";
+  return v;
 }
-#endif
 
-#endif
+WhisperUpdate whisper_check(const fs::path& root, bool automatic) {
+  WhisperUpdate u;
+  fs::path cli = os::find_program(root / WHISPER_DIR, "whisper-cli");
+  if (cli.empty()) return u;
+  u.local = whisper_version(cli);
+  if (automatic && !u.local.known) {
+    u.result = WhisperCheck::LocalUnknown;
+    return u;
+  }
+  WhisperRecord rec;
+  try {
+    rec = read_whisper_record(root);
+  } catch (const std::exception& e) {
+    u.warning = e.what();
+  }
+  u.skipped = rec.skip;
+  std::int64_t now = std::time(nullptr);
+  bool known = automatic && within(rec.checked, now, RECHECK_SEC);
+  if (!known && automatic && within(rec.failed, now, RETRY_SEC)) {
+    u.result = WhisperCheck::Deferred;
+  } else if (!known) {
+    // Counts as failed until a good answer is stored, so the next start also waits when this check is cut off or its result is lost.
+    rec.failed = now;
+    std::string problem = store_whisper_record(root, rec);
+    if (automatic && !problem.empty()) {
+      u.result = WhisperCheck::Deferred;
+      u.warning = "The automatic Whisper check was skipped and GitHub was not asked, because its time could not be saved: " + problem;
+    } else {
+      known = fetch_whisper_latest(automatic ? 5 : 15, u);
+      if (known) {
+        rec = {u.latest, rec.skip, now, 0};
+        problem = store_whisper_record(root, rec);
+      }
+      if (!problem.empty()) u.warning = "The result of the Whisper check could not be saved: " + problem;
+    }
+  }
+  // A release that was newer at the last good check still is, so a failed check does not hide it.
+  if (known || (automatic && !rec.latest.empty() && compare_whisper(u.local, rec.latest) == WhisperCheck::Newer)) {
+    u.latest = rec.latest;
+    u.result = compare_whisper(u.local, u.latest);
+  }
+  if (!automatic || u.result == WhisperCheck::Newer) u.files = sub_whisper_files(cli);
+  return u;
+}
+
+bool whisper_compared(WhisperCheck c) {
+  return c == WhisperCheck::Newer || c == WhisperCheck::Current || c == WhisperCheck::Ahead || c == WhisperCheck::DevBuild;
+}
+
+std::string whisper_advice() {
+  return std::string("LocalReel was tested with whisper.cpp ") + WHISPER_TESTED +
+         " and never replaces Whisper by itself; another version may give other results. To update by hand, first back up the folder that "
+         "holds whisper-cli.exe. Then replace whisper-cli.exe and all its DLLs together, with the files of one ZIP. The models stay.";
+}
+
+std::string whisper_report(const WhisperUpdate& u) {
+  if (u.result == WhisperCheck::Missing) return "[INFO] Whisper: whisper-cli was not found, so there is no version to check.\n";
+  std::string s = u.local.known ? "[INFO] Whisper: the library that whisper-cli loaded reports version " + u.local.text + ".\n"
+                                : "[WARN] Whisper: version Unknown (" + u.local.problem + ").\n";
+  if (!u.files.empty()) s += "[INFO] " + u.files + "\n";
+  std::string unknown = " It is not known whether a newer Whisper exists. The releases are at " + std::string(WHISPER_RELEASES_URL) + "\n";
+  switch (u.result) {
+    case WhisperCheck::Newer:
+      return s + "[INFO] whisper.cpp " + u.latest + " is available: " + WHISPER_RELEASES_URL + "\n[INFO] " + whisper_advice() + "\n";
+    case WhisperCheck::Current:
+      return s + "[INFO] That is the newest whisper.cpp release.\n";
+    case WhisperCheck::Ahead:
+      return s + "[INFO] The newest whisper.cpp release is " + u.latest + ", which is older.\n";
+    case WhisperCheck::DevBuild:
+      return s + "[INFO] The newest whisper.cpp release is " + u.latest +
+             ". A development build with the same number can be older or newer than it.\n";
+    case WhisperCheck::LocalUnknown:
+      return s + "[WARN] The newest whisper.cpp release is " + u.latest +
+             ", but it cannot be compared with an unknown version. The releases are at " + WHISPER_RELEASES_URL + "\n";
+    case WhisperCheck::Offline:
+      return s + "[ERROR] Whisper check: could not reach GitHub." + unknown;
+    case WhisperCheck::Limited:
+      return s + "[ERROR] Whisper check: " + u.detail + ", usually because this network asked too often. Try again in an hour." + unknown;
+    default:
+      return s + "[ERROR] Whisper check: " + u.detail + "." + unknown;
+  }
+}
+
+void whisper_skip(const fs::path& root, const std::string& version) {
+  WhisperRecord r = read_whisper_record(root);
+  r.skip = version;
+  write_whisper_record(root, r);
+}

@@ -599,6 +599,36 @@
     font-weight: 700;
     text-transform: uppercase;
   }
+  .sub-badge {
+    position: absolute;
+    left: 8px;
+    bottom: 8px;
+    z-index: 3;
+    padding: 2px 5px;
+    border-radius: 4px;
+    background: rgba(0, 0, 0, 0.84);
+    color: #fff;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+  }
+  .thumb-wrap.is-playing .sub-badge {
+    bottom: 10px;
+  }
+  .thumb-wrap:has(.thumb-error) .sub-badge {
+    display: none;
+  }
+  .sub-pill-inline {
+    display: inline-block;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-size: 10.5px;
+    font-weight: 700;
+    vertical-align: middle;
+  }
 
   .card-info {
     display: flex;
@@ -740,6 +770,30 @@
     color: var(--amber);
     margin-top: 3px;
   }
+
+  .sub-hits { margin-top: 5px; }
+  .sub-hit {
+    display: block;
+    width: 100%;
+    padding: 3px 0;
+    border: 0;
+    background: none;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 12px;
+    text-align: left;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+  }
+  .sub-hit:hover { color: var(--text); }
+  .sub-hit b { color: var(--accent); font-weight: 600; }
+  .sub-more { font-size: 11px; color: var(--text-muted); }
+  .list-table .sub-hits { max-width: 320px; }
+  .search-note { font-size: 12.5px; color: var(--text-muted); margin-bottom: 12px; }
+  .search-note:empty { display: none; }
+  .empty-state { display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 64px 16px; color: var(--text-muted); font-size: 14px; text-align: center; }
 
   .list-table {
     width: 100%;
@@ -994,6 +1048,7 @@
     z-index:7;
     box-shadow:0 10px 28px rgba(0,0,0,.55);
   }
+  #settingsMenu { max-height:min(var(--vh) - 140px, 100% - 50px); }
   .menu.open { display:block; }
   .menu .menu-title {
     font-size:11px;
@@ -1027,6 +1082,8 @@
     font-weight:700;
   }
   .menu-pill:disabled { opacity:0.35; cursor:not-allowed; }
+  .sub-state { margin-top:6px; font-size:12px; line-height:1.35; color:var(--text-muted); }
+  .sub-state.is-stale { color:#ffb74d; }
   #subsMenu { max-height:calc(100% - 70px); }
   .menu .menu-title.cue-head { display:flex; align-items:center; justify-content:space-between; }
   .cue-rows { display:grid; grid-template-columns:auto minmax(0,1fr); gap:6px 10px; align-items:center; font-size:12px; color:var(--text-muted); }
@@ -1257,6 +1314,12 @@
   }
   #abResetBtn { display:none; }
 
+  @media (max-width:860px) {
+    .topbar { height:auto; flex-wrap:wrap; padding:8px 20px; row-gap:8px; }
+    .top-actions { flex:1 1 100%; }
+    .top-actions .btn { flex-grow:1; justify-content:center; }
+  }
+
   @media (max-width:640px) {
     .yt-bottom {
       overflow-x:clip;
@@ -1274,6 +1337,7 @@
       padding:2px;
     }
     .search-wrap {
+      position:relative;
       order:2;
       flex:1 1 0;
       min-width:0;
@@ -1286,7 +1350,21 @@
       font-size:13px;
       border-radius:18px;
     }
-    .search-clear { display:none; }
+    .search-input:not(:placeholder-shown) { padding-right:38px; }
+    .search-input:placeholder-shown + .search-clear { display:none; }
+    .search-clear {
+      position:absolute;
+      top:0;
+      right:0;
+      width:36px;
+      height:36px;
+      padding:0;
+      border:0;
+      border-radius:18px;
+      background:none;
+      font-size:0;
+    }
+    .search-clear::before { content:"\2715"; font-size:14px; }
     .lang-switch { order:2; }
     .lang-switch button { height:30px; padding:0 8px; font-size:11px; }
     .top-actions {
@@ -1492,7 +1570,7 @@
   </button>
   <div class="search-wrap">
     <input type="text" id="searchInput" class="search-input" data-i18n-placeholder="search.placeholder" oninput="onSearchInput()">
-    <button class="search-clear" data-i18n="search.clear" onclick="clearSearch()"></button>
+    <button type="button" class="search-clear" data-i18n="search.clear" data-i18n-aria="search.clear" onclick="clearSearch()"></button>
   </div>
   <div class="lang-switch" role="group" data-i18n-aria="lang.label">
     <button type="button" data-lang="id" onclick="setLang('id')">ID</button>
@@ -1530,7 +1608,7 @@
     <section class="artist-header" id="artistHeader"></section>
     <div class="filter-row">
       <div class="chips-bar" id="formatChips"></div>
-      <select class="page-size-select" id="sortSelect" data-i18n-aria="sort.label" onchange="updateCurrentScrollState(); sortMode=this.value; currentPage=1; render(); pushAppState(false);">
+      <select class="page-size-select" id="sortSelect" data-i18n-aria="sort.label" onchange="updateCurrentScrollState(); sortMode=this.value; store.set('sortMode', sortMode); currentPage=1; render(); pushAppState(false);">
         <option value="default" data-i18n="sort.default"></option>
         <option value="title-asc" data-i18n="sort.titleAsc"></option>
         <option value="title-desc" data-i18n="sort.titleDesc"></option>
@@ -1550,6 +1628,7 @@
 
     <input type="file" id="folderInput" webkitdirectory directory multiple style="display:none" onchange="handleInputFiles(this.files)">
 
+    <div class="search-note" id="searchNote" role="status"></div>
     <div id="feedContainer"></div>
     <div id="paginationContainer"></div>
   </main>
@@ -1677,9 +1756,16 @@ const I18N = {
   'chip.webm': ['Format WebM', 'WebM Format'],
   'chip.nonwebm': ['Non-WebM (MP4/MKV)', 'Non-WebM (MP4/MKV)'],
   'chip.duplicate': ['Punya Duplikat', 'Has Duplicates'],
+  'chip.subText': ['Cari isi subtitle', 'Search subtitle text'],
+  'search.subLoading': ['Memuat teks subtitle...', 'Loading subtitle text...'],
+  'search.subFailed': ['Teks subtitle tidak bisa dimuat. Jalankan Scan lagi, lalu muat ulang halaman ini.', 'The subtitle text could not be loaded. Run Scan again, then reload this page.'],
+  'search.subMore': ['{n} baris lain', v => plural(v.n, 'more line', 'more lines')],
+  'empty.text': ['Tidak ada video yang cocok dengan pencarian atau filter ini.', 'No videos match this search or filter.'],
+  'empty.reset': ['Hapus filter dan pencarian', 'Clear filters and search'],
   'metric.nonwebm': ['Belum WebM', 'Not WebM'],
   'scan.waiting': ['Menunggu pemindaian folder / video_list.xlsx...', 'Waiting for a folder scan / video_list.xlsx...'],
   'scan.pickedCache': ['Folder Aktif (Cache .thumbnails): {name}', 'Active Folder (.thumbnails cache): {name}'],
+  'scan.unreadable': ['{n} file dilewati karena tidak bisa dibaca', v => `${plural(v.n, 'file', 'files')} skipped: could not be read`],
   'scan.picked': ['Folder Aktif: {name}', 'Active Folder: {name}'],
   'scan.excel': ['{source} ({n} judul)', v => `${v.source} (${plural(v.n, 'title', 'titles')})`],
   'scan.noExcel': ['Tanpa Excel ({n} judul)', v => `No Excel (${plural(v.n, 'title', 'titles')})`],
@@ -1740,6 +1826,10 @@ const I18N = {
   'subs.title': ['Subtitle', 'Subtitles'],
   'subs.off': ['Mati', 'Off'],
   'subs.orig': ['Asli', 'Original'],
+  'subs.fresh': ['Sesuai dengan subtitle asli saat ini', 'Matches the current original subtitles'],
+  'subs.stale': ['Usang, subtitle asli berubah setelah terjemahan ini dibuat', 'Outdated, the original subtitles changed after this translation'],
+  'subs.legacy': ['Terjemahan lama, versi subtitle aslinya tidak tercatat', 'Older translation, its original version was not recorded'],
+  'subs.unknown': ['Kecocokan dengan subtitle asli tidak bisa diperiksa', 'Could not be checked against the original subtitles'],
   'cue.title': ['Tampilan', 'Appearance'],
   'cue.reset': ['Reset', 'Reset'],
   'cue.bg': ['Latar', 'Background'],
@@ -1758,6 +1848,15 @@ const I18N = {
   'cue.normal': ['Normal', 'Normal'],
   'cue.large': ['Besar', 'Large'],
   'cue.huge': ['Sangat Besar', 'Extra Large'],
+  'copy.title': ['Perbaiki subtitle', 'Fix subtitles'],
+  'copy.time': ['Salin waktu', 'Copy time'],
+  'copy.fix': ['Salin perintah --fix', 'Copy --fix command'],
+  'copy.hint': ['Bagian: loop A-B bila aktif, selain itu 10 detik sebelum sampai 10 detik sesudah posisi sekarang. Tempel di Fix Subtitle Part, atau di Command Prompt atau PowerShell yang dibuka di folder LocalReel.',
+    'Part: the A-B loop when it is on, otherwise 10 seconds before to 10 seconds after the current position. Paste it in Fix Subtitle Part, or in Command Prompt or PowerShell opened in the LocalReel folder.'],
+  'copy.noTrack': ['Video ini belum punya subtitle asli, jadi belum ada yang bisa diperbaiki.', 'This video has no original subtitles yet, so there is nothing to fix.'],
+  'flash.copied': ['Disalin: {text}', 'Copied: {text}'],
+  'flash.copyFailed': ['Browser menolak menyalin', 'The browser refused to copy'],
+  'flash.tooLong': ['Loop A-B lebih dari {n} detik', 'The A-B loop is longer than {n} seconds'],
   'flash.subsOff': ['Subtitle mati', 'Subtitles off'],
   'flash.subsFailed': ['Subtitle {name} tidak bisa dimuat', 'Subtitles {name} could not be loaded'],
   'upnext.title': ['Berikutnya', 'Up Next'],
@@ -1830,21 +1929,28 @@ let selectedFolder = '';
 let selectedStatus = '';
 let selectedFormat = '';
 let selectedArtist = '';
-let viewMode = 'grid';
-let hoverPreviewMode = 'on';
+const PAGE_SIZES = [10, 20, 40, 0];
+// A reload keeps the view of its history entry; the saved choice applies to a new visit.
+const savedView = (key, values) => [window.history.state?.[key], store.get(key, null), values[0]].find(v => values.includes(v));
+let viewMode = savedView('viewMode', ['grid', 'list']);
+let hoverPreviewMode = savedView('hoverPreviewMode', ['on', 'off']);
 let currentPage = 1;
-let pageSize = 10;
-let sortMode = 'default';
+let pageSize = savedView('pageSize', PAGE_SIZES);
+let sortMode = savedView('sortMode', Array.from($('sortSelect').options, o => o.value));
+$('sortSelect').value = sortMode;
 let homeSeed = createSeed();
 
-const CELL_W = 480, CELL_H = 270, THUMB_QUALITY = 0.8, THUMB_SLICE_MS = 8, THUMB_EXTRACT_TIMEOUT_MS = 8500;
+const CELL_W = 480, CELL_H = 270, THUMB_QUALITY = 0.8, THUMB_SLICE_MS = 8, THUMB_EXTRACT_TIMEOUT_MS = 8500, THUMB_WORKERS = 3;
 const isSpriteSize = (w, h) => (w === 1920 && h === 1080) || (w === 960 && h === 540) || (w === 1280 && h === 720);
 
 const memThumbCache = new Map();
 const THUMB_CACHE_MAX = 200;
+const retiredThumbUrls = new Set();
+let thumbQueue = [], thumbWorkers = 0;
+const thumbJobs = new Map();
 let scanBlobUrls = [];
+let scansRunning = 0;
 let activeHoverTimer = null;
-let renderSeq = 0;
 let activeHoverCard = null;
 let visibleObserver = null;
 
@@ -1967,6 +2073,11 @@ function watchedBarHtml(row) {
 }
 
 const errorBadgeHtml = row => row.broken ? `<span class="thumb-error">${t('card.broken')}</span>` : '';
+function subBadgeHtml(row) {
+  if (!row.subs || !row.subs.length) return '';
+  const codes = row.subs.map(s => (s.code === 'orig' ? row.subLang || 'ORIG' : s.code).toUpperCase()).join(', ');
+  return `<span class="sub-badge" title="Subtitle: ${escapeHtml(codes)}">CC</span>`;
+}
 const statusCellHtml = row => t('status.' + row.status) + (row.broken ? `<br><span class="error-text">${t('card.broken')}</span>` : '');
 
 function refreshCardMarks(index) {
@@ -1996,21 +2107,31 @@ function thumbCacheGet(key) {
   return data;
 }
 
-function thumbCacheSet(key, data) {
-  const prev = memThumbCache.get(key);
-  if (prev && prev.owned && prev.imgUrl !== data.imgUrl) URL.revokeObjectURL(prev.imgUrl);
+function dropThumb(key) {
+  const data = memThumbCache.get(key);
   memThumbCache.delete(key);
+  if (data && data.owned) retiredThumbUrls.add(data.imgUrl);
+}
+
+// Lazy images may not have loaded yet, so a URL is revoked only after its last <img> is gone.
+function revokeRetiredThumbs() {
+  if (!retiredThumbUrls.size) return;
+  const shown = new Set(Array.from(document.images, img => img.src));
+  retiredThumbUrls.forEach(url => {
+    if (shown.has(url)) return;
+    URL.revokeObjectURL(url);
+    retiredThumbUrls.delete(url);
+  });
+}
+
+function thumbCacheSet(key, data) {
+  dropThumb(key);
   memThumbCache.set(key, data);
-  while (memThumbCache.size > THUMB_CACHE_MAX) {
-    const [oldKey, old] = memThumbCache.entries().next().value;
-    memThumbCache.delete(oldKey);
-    if (old.owned) URL.revokeObjectURL(old.imgUrl);
-  }
+  while (memThumbCache.size > THUMB_CACHE_MAX) dropThumb(memThumbCache.keys().next().value);
 }
 
 function clearThumbCache() {
-  memThumbCache.forEach(data => { if (data.owned) URL.revokeObjectURL(data.imgUrl); });
-  memThumbCache.clear();
+  memThumbCache.forEach((data, key) => dropThumb(key));
 }
 
 function trackedObjectUrl(urls, blob) {
@@ -2020,7 +2141,8 @@ function trackedObjectUrl(urls, blob) {
 }
 
 function newScanState() {
-  return { files: [], artistMap: new Map(), artistList: [], urls: [], stealth: new Map(), stealthDirs: new Map() };
+  scansRunning++;
+  return { files: [], artistMap: new Map(), artistList: [], urls: [], subSource: null, stealth: new Map(), stealthDirs: new Map(), unreadable: 0 };
 }
 
 function applyStealthManifest(scan, text) {
@@ -2070,23 +2192,125 @@ const parseTimes = t => Array.isArray(t) ? t.map(Number).filter(n => isFinite(n)
 const SUB_NAME = /^[0-9a-f]{16}\.(orig|[a-z]{2,3})\.vtt$/;
 const subOrder = (a, b) => (a.code === 'orig') !== (b.code === 'orig') ? (a.code === 'orig' ? -1 : 1) : a.code.localeCompare(b.code);
 
-function preloadedSubs(list) {
+const trackLang = text => /^Language:\s*([a-z]{2,3})\s*$/m.exec(text.split(/\r?\n\r?\n/, 1)[0])?.[1] || '';
+
+const SUB_STATES = new Set(['fresh', 'stale', 'legacy', 'unknown']);
+
+function preloadedSubs(list, states) {
   if (location.protocol === 'file:' || !Array.isArray(list)) return [];
   return list.map(rel => {
     const m = SUB_NAME.exec(String(rel).split('/').pop());
-    return m ? { code: m[1], src: encodePath(normalizeRelPathJs(rel)) } : null;
+    if (!m) return null;
+    const state = states && states[m[1]];
+    return { code: m[1], src: encodePath(normalizeRelPathJs(rel)), state: SUB_STATES.has(state) ? state : '' };
   }).filter(Boolean).sort(subOrder);
 }
 
-function applySubFiles(scan, subFiles) {
+async function applySubFiles(scan, subFiles) {
   if (!subFiles.size) return;
+  scan.subSource = async () => {
+    const texts = {};
+    for (const [name, file] of subFiles) texts[name.slice(0, -4)] = await file.text();
+    return texts;
+  };
   const byHash = new Map();
   subFiles.forEach((file, name) => {
     const hash = name.slice(0, 16);
     if (!byHash.has(hash)) byHash.set(hash, []);
     byHash.get(hash).push({ code: SUB_NAME.exec(name)[1], src: trackedObjectUrl(scan.urls, file.slice(0, file.size, 'text/vtt')) });
   });
-  scan.files.forEach(f => { f.subs = (byHash.get(sha256Hex16(f.origRelPath)) || []).sort(subOrder); });
+  for (const f of scan.files) {
+    const hash = sha256Hex16(f.origRelPath), orig = subFiles.get(`${hash}.orig.vtt`);
+    f.subs = (byHash.get(hash) || []).sort(subOrder);
+    if (f.subs.length) f.subId = hash;
+    if (orig) Object.assign(f, { fixable: true, subLang: trackLang(await orig.slice(0, 1024).text()) });
+  }
+}
+
+// The callback name is fixed, because .thumbnails/subtitles.js calls it.
+function preloadedSubText(version) {
+  return () => new Promise((resolve, reject) => {
+    const el = document.createElement('script');
+    window.localreelSubtitles = resolve;
+    el.src = `.thumbnails/subtitles.js?v=${version}`;
+    el.onload = () => { el.remove(); reject(new Error('subtitles.js has no text')); };
+    el.onerror = () => { el.remove(); reject(new Error('subtitles.js is missing')); };
+    document.head.append(el);
+  });
+}
+
+function parseCues(vtt) {
+  const cues = [];
+  for (const block of vtt.split(/\r?\n(?:\r?\n)+/)) {
+    const m = /^(?:(\d+):)?(\d\d):(\d\d)[.,]\d+[ \t]+-->.*\r?\n([\s\S]+)/m.exec(block);
+    if (!m) continue;
+    const lines = m[4].replace(/<[^>]*>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').split(/\r?\n/);
+    const text = lines.join(' ');
+    // Long lines are wrapped, and scripts without spaces have none at the wrap, so both ways of joining are searched.
+    cues.push({ at: (Number(m[1]) || 0) * 3600 + Number(m[2]) * 60 + Number(m[3]), text, keys: (lines.length > 1 ? [text, lines.join('')] : [text]).map(searchKey) });
+  }
+  return cues;
+}
+
+const searchKey = text => text.normalize('NFC').toLowerCase();
+const SUB_HITS_SHOWN = 3;
+let subSource = null, subTexts = null, subTextNote = '';
+let searchSubs = store.get('searchSubs', false);
+
+function resetSubText(source) {
+  subSource = source;
+  subTexts = null;
+  subTextNote = '';
+}
+
+async function loadSubText() {
+  const source = subSource;
+  const loaded = new Map();
+  let note = '';
+  subTexts = loaded;
+  subTextNote = 'search.subLoading';
+  try {
+    for (const [name, vtt] of Object.entries(await source())) {
+      const [id, code] = name.split('.');
+      if (!loaded.has(id)) loaded.set(id, []);
+      loaded.get(id).push({ code, cues: parseCues(vtt) });
+    }
+    loaded.forEach(tracks => tracks.sort(subOrder));
+  } catch (e) {
+    console.warn('[localreel] subtitle text is not searchable:', e.message);
+    note = 'search.subFailed';
+  }
+  if (subSource !== source) return;
+  subTextNote = note;
+  render();
+}
+
+function findInSubs(row, key) {
+  const hits = [];
+  let total = 0;
+  for (const { code, cues } of subTexts.get(row.subId) || []) {
+    for (const c of cues) {
+      if (!c.keys.some(k => k.includes(key))) continue;
+      if (++total <= SUB_HITS_SHOWN) hits.push({ at: c.at, text: c.text, lang: code === 'orig' ? row.subLang : code });
+    }
+  }
+  return total ? { hits, total } : null;
+}
+
+function subHitsHtml(found, index) {
+  if (!found) return '';
+  const more = found.total - found.hits.length;
+  return `<div class="sub-hits">${found.hits.map(h =>
+    `<button type="button" class="sub-hit" data-hit="${index}" data-at="${h.at}" title="${escapeHtml(h.text)}"><b>${clock(h.at)}</b> ${h.lang ? escapeHtml(h.lang.toUpperCase()) + ' • ' : ''}${escapeHtml(h.text)}</button>`).join('')}${
+    more ? `<div class="sub-more">+ ${t('search.subMore', { n: more })}</div>` : ''}</div>`;
+}
+
+function toggleSubSearch() {
+  searchSubs = !searchSubs;
+  store.set('searchSubs', searchSubs);
+  currentPage = 1;
+  render();
+  if (searchSubs) $('searchInput').focus();
 }
 
 async function readSubFiles(dirHandle) {
@@ -2115,6 +2339,9 @@ function videoFile(name, fields) {
     sprite: false,
     times: [],
     subs: [],
+    subId: '',
+    subLang: '',
+    fixable: false,
     fileObj: null,
     ...fields
   };
@@ -2137,11 +2364,18 @@ function scannedVideo(scan, file, relPath, rootName, stealth) {
 async function addScannedFile(scan, name, relPath, rootName, getFile) {
   const stealth = scan.stealth.get(name);
   const artistName = artistPhotoName(scan, relPath, name, stealth);
-  if (artistName) {
-    registerArtistAsset(scan, artistName, trackedObjectUrl(scan.urls, artistPhotoBlob(await getFile(), stealth)));
-  } else if (stealth ? isVideoStealth(stealth) : VIDEO_EXTS.has(name.split('.').pop().toLowerCase())) {
-    scan.files.push(scannedVideo(scan, await getFile(), relPath, rootName, stealth));
+  if (!artistName && !(stealth ? isVideoStealth(stealth) : VIDEO_EXTS.has(name.split('.').pop().toLowerCase()))) return;
+  let file;
+  try {
+    file = await getFile();
+  } catch (e) {
+    if (e.name === 'AbortError') throw e;
+    scan.unreadable++;
+    console.warn(`[localreel] ${relPath} is unreadable:`, e);
+    return;
   }
+  if (artistName) registerArtistAsset(scan, artistName, trackedObjectUrl(scan.urls, artistPhotoBlob(file, stealth)));
+  else scan.files.push(scannedVideo(scan, file, relPath, rootName, stealth));
 }
 
 async function readThumbText(dirHandle, name) {
@@ -2158,12 +2392,14 @@ let scanLabel = () => t('scan.waiting');
 const showScanLabel = () => { $('folderPathInfo').textContent = scanLabel(); };
 
 function commitScan(scan, label) {
+  scansRunning--;
   clearThumbCache();
   scanBlobUrls.forEach(url => URL.revokeObjectURL(url));
   scanBlobUrls = scan.urls;
   scannedFiles = scan.files;
   artistAssetMap = scan.artistMap;
   artistAssetList = scan.artistList;
+  resetSubText(scan.subSource);
   scanLabel = label;
   showScanLabel();
   reconcileData();
@@ -2171,6 +2407,8 @@ function commitScan(scan, label) {
 
 function rollbackScan(scan) {
   scan.urls.forEach(url => URL.revokeObjectURL(url));
+  scansRunning--;
+  if (!filteredRows.length) render();
 }
 
 function clearBrowserCache() {
@@ -2181,6 +2419,7 @@ function clearBrowserCache() {
 
 function toggleHoverMode() {
   hoverPreviewMode = hoverPreviewMode === 'on' ? 'off' : 'on';
+  store.set('hoverPreviewMode', hoverPreviewMode);
   $('autoPlayModeBtn').textContent = t(hoverPreviewMode === 'on' ? 'top.previewOn' : 'top.previewOff');
   render();
 }
@@ -2295,7 +2534,7 @@ function resolveSingleArtistPhotoUrl(name, fallbackFolder) {
 function onSingleAvatarError(imgEl) {
   const stage = Number(imgEl.dataset.fallbackStage || '0');
   const rawName = imgEl.dataset.rawArtist || '';
-  const exts = ['jpg', 'jpeg', 'png', 'avif', 'webp'];
+  const exts = ['jpg', 'jpeg', 'png', 'avif'];
   if (stage < exts.length && rawName) {
     imgEl.dataset.fallbackStage = String(stage + 1);
     imgEl.src = `Artist-main/${encodeURIComponent(rawName)}.${exts[stage]}`;
@@ -2349,7 +2588,7 @@ async function pickFolder() {
     dirHandle = await window.showDirectoryPicker({ mode: 'read' });
     applyStealthManifest(scan, await readThumbText(dirHandle, 'manifest.json'));
     await scanDirectoryHandle(scan, dirHandle, '', dirHandle.name);
-    applySubFiles(scan, await readSubFiles(dirHandle));
+    await applySubFiles(scan, await readSubFiles(dirHandle));
     const idxText = await readThumbText(dirHandle, 'index.json');
     if (idxText) {
       try {
@@ -2373,7 +2612,8 @@ async function pickFolder() {
     document.getElementById('folderInput').click();
     return;
   }
-  commitScan(scan, () => t('scan.pickedCache', { name: dirHandle.name }));
+  const n = scan.unreadable;
+  commitScan(scan, () => t('scan.pickedCache', { name: dirHandle.name }) + (n ? ` • ${t('scan.unreadable', { n })}` : ''));
 }
 
 async function scanDirectoryHandle(scan, dirHandle, parentPath, rootName) {
@@ -2415,6 +2655,17 @@ async function applyThumbIndex(scan, text, getDat) {
 async function handleInputFiles(fileList) {
   if (!fileList || !fileList.length) return;
   const scan = newScanState();
+  let rootName;
+  try {
+    rootName = await readInputFiles(scan, fileList);
+  } catch (e) {
+    rollbackScan(scan);
+    throw e;
+  }
+  commitScan(scan, () => t('scan.picked', { name: rootName }));
+}
+
+async function readInputFiles(scan, fileList) {
   const rootName = fileList[0].webkitRelativePath.split('/')[0] || t('scan.selectedFolder');
 
   let indexFile = null;
@@ -2442,7 +2693,7 @@ async function handleInputFiles(fileList) {
     if (parts.slice(1, -1).some((seg, i) => isSkippedDir(seg, i === 0))) continue;
     await addScannedFile(scan, file.name, normalizeRelPathJs(parts.slice(1).join('/')), rootName, () => file);
   }
-  applySubFiles(scan, subFiles);
+  await applySubFiles(scan, subFiles);
   if (indexFile) {
     try {
       await applyThumbIndex(scan, await indexFile.text(), name => datFileMap.get(name) || null);
@@ -2450,7 +2701,7 @@ async function handleInputFiles(fileList) {
       console.warn('[localreel] index.json is unreadable:', e);
     }
   }
-  commitScan(scan, () => t('scan.picked', { name: rootName }));
+  return rootName;
 }
 
 function loadPreloadedScan() {
@@ -2470,8 +2721,10 @@ function loadPreloadedScan() {
     });
   }
 
+  if (PRELOADED_SCAN.subText) scan.subSource = preloadedSubText(PRELOADED_SCAN.subText);
   scan.files = PRELOADED_SCAN.files.map(f => {
     const relPath = normalizeRelPathJs(f.relPath);
+    const tracks = (Array.isArray(f.subs) ? f.subs : []).map(rel => String(rel).split('/').pop()).filter(name => SUB_NAME.test(name));
     return videoFile(f.name, {
       folder: f.folder,
       size: Number(f.size) || 0,
@@ -2483,7 +2736,10 @@ function loadPreloadedScan() {
       seconds: Number(f.duration) || 0,
       sprite: Boolean(f.sprite),
       times: parseTimes(f.times),
-      subs: preloadedSubs(f.subs)
+      subs: preloadedSubs(f.subs, f.subState),
+      subId: tracks.length ? tracks[0].slice(0, 16) : '',
+      subLang: f.subLang || '',
+      fixable: tracks.some(name => name.endsWith('.orig.vtt'))
     });
   }).filter(f => VIDEO_EXTS.has(f.ext));
   const { root, excelSource, scannedAt } = PRELOADED_SCAN, n = activeCatalog.length;
@@ -2509,6 +2765,9 @@ function fileFields(f) {
     sprite: Boolean(f.sprite),
     times: f.times || [],
     subs: f.subs || [],
+    subId: f.subId,
+    subLang: f.subLang,
+    fixable: f.fixable,
     ext: f.ext,
     isWebm: f.isWebm,
     size: f.size,
@@ -2691,7 +2950,7 @@ function scoreFrameVisual(ctx, { dx, dy, rw, rh }) {
   return (stdDev * 1.45 + sat * 0.85) * exposurePenalty;
 }
 
-async function resolveThumbnail(row, thumbId) {
+async function resolveThumbnail(row, thumbId, signal) {
   if (!row.fileName) return;
   const key = makeThumbKey(row);
 
@@ -2709,25 +2968,28 @@ async function resolveThumbnail(row, thumbId) {
     return;
   }
 
-  const expectedRel = getLocalCacheRelPath(row);
-  const expectedUrl = encodePath(expectedRel);
-  const existsInFolder = await new Promise(resolve => {
-    const testImg = new Image();
-    testImg.onload = () => {
-      row.sprite = row.sprite || isSpriteSize(testImg.naturalWidth, testImg.naturalHeight);
-      resolve(true);
-    };
-    testImg.onerror = () => resolve(false);
-    testImg.src = expectedUrl;
-  });
+  if (!row.fileObj) {
+    const expectedRel = getLocalCacheRelPath(row);
+    const expectedUrl = encodePath(expectedRel);
+    const existsInFolder = await new Promise(resolve => {
+      const testImg = new Image();
+      testImg.onload = () => {
+        row.sprite = row.sprite || isSpriteSize(testImg.naturalWidth, testImg.naturalHeight);
+        resolve(true);
+      };
+      testImg.onerror = signal.onabort = () => resolve(false);
+      testImg.src = expectedUrl;
+    });
+    if (signal.aborted) return;
 
-  if (existsInFolder) {
-    row.thumbRelPath = expectedRel;
-    const data = { imgUrl: expectedUrl, sprite: Boolean(row.sprite), durationText: row.duration || '' };
-    thumbCacheSet(key, data);
-    updateCacheStats();
-    applyThumbToDom(thumbId, data, row);
-    return;
+    if (existsInFolder) {
+      row.thumbRelPath = expectedRel;
+      const data = { imgUrl: expectedUrl, sprite: Boolean(row.sprite), durationText: row.duration || '' };
+      thumbCacheSet(key, data);
+      updateCacheStats();
+      applyThumbToDom(thumbId, data, row);
+      return;
+    }
   }
 
   const srcUrl = getVideoSourceUrl(row);
@@ -2749,6 +3011,7 @@ async function resolveThumbnail(row, thumbId) {
     done();
     done = null;
   };
+  signal.onabort = cleanup;
   timer = setTimeout(() => {
     applyThumbToDom(thumbId, { imgUrl: null, sprite: false, durationText: row.duration || '' }, row);
     cleanup();
@@ -2796,18 +3059,16 @@ async function resolveThumbnail(row, thumbId) {
       }
 
       (bestCandidate.canvas || canvas).toBlob(blob => {
-        if (!blob) {
-          applyThumbToDom(thumbId, { imgUrl: null, sprite: false, durationText: durText }, row);
-          return;
-        }
-        const record = { imgUrl: URL.createObjectURL(blob), sprite: false, durationText: durText, owned: true };
-        thumbCacheSet(key, record);
+        if (!done) return;
+        const record = { imgUrl: blob && URL.createObjectURL(blob), sprite: false, durationText: durText, owned: true };
+        if (blob) thumbCacheSet(key, record);
         applyThumbToDom(thumbId, record, row);
+        cleanup();
       }, 'image/webp', THUMB_QUALITY);
     } catch {
       applyThumbToDom(thumbId, { imgUrl: null, sprite: false, durationText: durText }, row);
+      cleanup();
     }
-    cleanup();
   };
 
   vid.onerror = () => {
@@ -2815,6 +3076,38 @@ async function resolveThumbnail(row, thumbId) {
     cleanup();
   };
   await finished;
+}
+
+async function thumbWorker() {
+  thumbWorkers++;
+  let sliceStart = performance.now();
+  for (let item; (item = thumbQueue.shift());) {
+    const job = new AbortController();
+    thumbJobs.set(item.row, job);
+    try {
+      await resolveThumbnail(item.row, item.thumbId, job.signal);
+    } catch (e) {
+      console.warn('[localreel] thumbnail failed:', e);
+    }
+    if (thumbJobs.get(item.row) === job) thumbJobs.delete(item.row);
+    if (performance.now() - sliceStart > THUMB_SLICE_MS) {
+      await new Promise(r => setTimeout(r));
+      sliceStart = performance.now();
+    }
+  }
+  thumbWorkers--;
+}
+
+// Rows are new objects after every scan, so this also stops all jobs of the previous scan.
+function queueThumbs(items) {
+  const wanted = new Set(items.map(item => item.row));
+  thumbJobs.forEach((job, row) => {
+    if (wanted.has(row)) return;
+    thumbJobs.delete(row);
+    job.abort();
+  });
+  thumbQueue = items.filter(item => !thumbJobs.has(item.row));
+  while (thumbWorkers < THUMB_WORKERS && thumbQueue.length) thumbWorker();
 }
 
 const lazyBgObserver = new IntersectionObserver(entries => {
@@ -2853,7 +3146,7 @@ function applyThumbToDom(thumbId, data, row) {
     <span class="preview-pill">${t('card.preview')}</span>
     ${durBadge}
     <div class="hover-progress-track"><div class="hover-progress-fill"></div></div>
-    ${el.classList.contains('thumb-wrap') ? watchedBarHtml(row) + errorBadgeHtml(row) : ''}
+    ${el.classList.contains('thumb-wrap') ? watchedBarHtml(row) + subBadgeHtml(row) + errorBadgeHtml(row) : ''}
   `;
   observeLazy(el);
 
@@ -2898,9 +3191,9 @@ function showMoment(el, row) {
   sprite.style.backgroundImage = `url("${assetUrl}")`;
   sprite.style.backgroundSize = '400% 400%';
   sprite.style.backgroundPosition = momentCellPos(i);
-  const t = momentTime(row, i);
+  const at = momentTime(row, i);
   const pill = el.querySelector('.preview-pill');
-  if (pill) pill.textContent = t === null ? `${i}/15` : `▶ ${clock(t)}`;
+  if (pill) pill.textContent = at === null ? `${i}/15` : `▶ ${clock(at)}`;
   const fill = el.querySelector('.hover-progress-fill');
   if (fill) fill.style.transform = `scaleX(${i / 15})`;
 }
@@ -3061,6 +3354,7 @@ function regenerateMissingThumbs() {
 
 function toggleViewMode() {
   viewMode = viewMode === 'grid' ? 'list' : 'grid';
+  store.set('viewMode', viewMode);
   $('viewToggleBtn').textContent = t(viewMode === 'grid' ? 'top.tableView' : 'top.gridView');
   render();
   pushAppState(true);
@@ -3110,7 +3404,9 @@ function renderNavigation() {
   const chips = [['', 'chip.all'], ['webm', 'chip.webm'], ['non-webm', 'chip.nonwebm'], ['duplicate', 'chip.duplicate']];
   $('formatChips').innerHTML = chips.map(([val, key]) => `
     <button class="chip ${selectedFormat === val ? 'active' : ''}" onclick="updateCurrentScrollState(); selectedFormat='${val}'; currentPage=1; render(); pushAppState(false);">${t(key)}</button>
-  `).join('');
+  `).join('') + (subSource ? `
+    <button type="button" class="chip ${searchSubs ? 'active' : ''}" id="subSearchChip" aria-pressed="${searchSubs}" onclick="toggleSubSearch()">${t('chip.subText')}</button>
+  ` : '');
 
   $('topMetrics').innerHTML = `
     <span class="metric">Excel: <b>${activeCatalog.length}</b></span>
@@ -3140,11 +3436,11 @@ function sortRows(rows) {
   return rows.sort((a, b) => rank(a) - rank(b));
 }
 
-function feedItem(r, thumbQueue) {
+function feedItem(r, thumbItems) {
   const realIndex = mergedRows.indexOf(r);
   const thumbId = `thumb_${realIndex}`;
   const hasPlayable = Boolean(r.fileObj || r.relPath);
-  if (hasPlayable) thumbQueue.push({ row: r, thumbId });
+  if (hasPlayable) thumbItems.push({ row: r, thumbId });
   const events = hasPlayable
     ? `onmouseenter="onCardMouseEnter('${thumbId}', ${realIndex})" onmouseleave="onCardMouseLeave('${thumbId}')" onclick="openFromCard('${thumbId}', ${realIndex})"`
     : '';
@@ -3160,6 +3456,10 @@ function render() {
 
   const q = document.getElementById('searchInput').value.toLowerCase().trim();
   const artistFilter = selectedArtist ? artistKey(selectedArtist) : '';
+  const inSubs = searchSubs && q && subSource;
+  if (inSubs && !subTexts) loadSubText();
+  $('searchNote').textContent = inSubs && subTextNote ? t(subTextNote) : '';
+  const subKey = searchKey(q), subFound = new Map();
   const baseFiltered = mergedRows.filter(r => {
     if (artistFilter && !rowHasArtist(r, artistFilter)) return false;
     if (selectedFolder && r.folder !== selectedFolder) return false;
@@ -3169,7 +3469,9 @@ function render() {
     if (selectedFormat === 'duplicate' && r.altFiles.length === 0) return false;
     if (q) {
       const hay = `${r.title} ${r.origTitle} ${r.artist} ${r.fileName} ${r.folder} ${r.altFiles.join(' ')}`.toLowerCase();
-      if (!hay.includes(q)) return false;
+      const found = inSubs ? findInSubs(r, subKey) : null;
+      if (found) subFound.set(r, found);
+      if (!found && !hay.includes(q)) return false;
     }
     return true;
   });
@@ -3186,12 +3488,15 @@ function render() {
   const pageRows = filteredRows.slice(startIdx, endIdx);
 
   const container = document.getElementById('feedContainer');
-  const thumbQueue = [];
+  const thumbItems = [];
   unobserveLazy(container);
 
-  if (viewMode === 'grid') {
+  const loading = scansRunning > 0 || (inSubs && subTextNote === 'search.subLoading');
+  if (!totalFiltered && mergedRows.length && !loading) {
+    container.innerHTML = `<div class="empty-state">${t('empty.text')}<button type="button" class="btn" onclick="resetFilters()">${t('empty.reset')}</button></div>`;
+  } else if (viewMode === 'grid') {
     container.innerHTML = `<div class="video-grid">` + pageRows.map(r => {
-      const { realIndex, thumbId, hasPlayable, events } = feedItem(r, thumbQueue);
+      const { realIndex, thumbId, hasPlayable, events } = feedItem(r, thumbItems);
 
       const ext = escapeHtml(r.ext.toUpperCase());
       const [pillClass, pillText] = {
@@ -3216,6 +3521,7 @@ function render() {
           <div class="thumb-wrap" id="${thumbId}" data-index="${realIndex}">
             <div class="thumb-empty">${t(hasPlayable ? 'card.loading' : 'card.notFound')}</div>
             <span class="thumb-badge-top ${pillClass}">${pillText}</span>
+            ${subBadgeHtml(r)}
             ${errorBadgeHtml(r)}
           </div>
           <div class="card-info">
@@ -3229,6 +3535,7 @@ function render() {
                 <span>${formatBytes(r.size)}</span>
               </div>
               ${dupLine}
+              ${subHitsHtml(subFound.get(r), realIndex)}
             </div>
           </div>
         </div>
@@ -3244,13 +3551,13 @@ function render() {
         </thead>
         <tbody>
           ${pageRows.map(r => {
-            const { realIndex, thumbId, hasPlayable, events } = feedItem(r, thumbQueue);
+            const { realIndex, thumbId, hasPlayable, events } = feedItem(r, thumbItems);
             return `
               <tr ${events} style="cursor:${hasPlayable ? 'pointer' : 'default'}">
                 <td>${r.no}</td>
                 <td><div class="mini-thumb" id="${thumbId}" data-index="${realIndex}"></div></td>
                 <td>${escapeHtml(r.folder)}</td>
-                <td><b>${escapeHtml(r.title)}</b></td>
+                <td><b>${escapeHtml(r.title)}</b>${r.subs && r.subs.length ? ' <span class="sub-pill-inline">CC</span>' : ''}${subHitsHtml(subFound.get(r), realIndex)}</td>
                 <td>${escapeHtml(r.origTitle)}</td>
                 <td>${artistLinksHtml(r.artist) || '-'}</td>
                 <td>${escapeHtml(r.fileName) || '-'}</td>
@@ -3264,18 +3571,8 @@ function render() {
     `;
   }
 
-  const myRender = ++renderSeq;
-  (async () => {
-    let sliceStart = performance.now();
-    for (const item of thumbQueue) {
-      if (myRender !== renderSeq) return;
-      await resolveThumbnail(item.row, item.thumbId);
-      if (performance.now() - sliceStart > THUMB_SLICE_MS) {
-        await new Promise(r => setTimeout(r));
-        sliceStart = performance.now();
-      }
-    }
-  })();
+  queueThumbs(thumbItems);
+  revokeRetiredThumbs();
   renderPagination(totalFiltered, startIdx, endIdx, totalPages);
 }
 
@@ -3290,6 +3587,7 @@ function goToPage(p) {
 function changePageSize(newSize) {
   updateCurrentScrollState();
   pageSize = Number(newSize);
+  store.set('pageSize', pageSize);
   currentPage = 1;
   render();
   pushAppState(false);
@@ -3325,6 +3623,15 @@ function clearFilters() {
   currentPage = 1;
   const searchEl = document.getElementById('searchInput');
   if (searchEl) searchEl.value = '';
+}
+
+function resetFilters() {
+  clearTimeout(searchRenderTimer);
+  clearTimeout(searchHistoryTimer);
+  updateCurrentScrollState();
+  clearFilters();
+  render();
+  pushAppState(false);
 }
 
 function goHome() {
@@ -3407,6 +3714,13 @@ document.addEventListener('click', e => {
   openArtist(el.dataset.artist);
 }, true);
 
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-hit]');
+  if (!el) return;
+  e.stopPropagation();
+  playLocal(Number(el.dataset.hit), false, Number(el.dataset.at));
+}, true);
+
 function renderPagination(totalFiltered, startIdx, endIdx, totalPages) {
   const pagEl = document.getElementById('paginationContainer');
   if (!pagEl) return;
@@ -3445,7 +3759,7 @@ function renderPagination(totalFiltered, startIdx, endIdx, totalPages) {
       <div class="page-controls">
         ${pageButtonsHtml}
         <select class="page-size-select" onchange="changePageSize(this.value)" title="${t('page.sizeTip')}">
-          ${[10, 20, 40, 0].map(n => `<option value="${n}" ${pageSize === n ? 'selected' : ''}>${n ? t('page.per', { n }) : t('page.all')}</option>`).join('')}
+          ${PAGE_SIZES.map(n => `<option value="${n}" ${pageSize === n ? 'selected' : ''}>${n ? t('page.per', { n }) : t('page.all')}</option>`).join('')}
         </select>
       </div>
     </div>
@@ -3796,7 +4110,7 @@ window.addEventListener('popstate', e => {
   }
 });
 
-function playLocal(realIndex, fromPopState = false) {
+function playLocal(realIndex, fromPopState = false, startAt = null) {
   const row = mergedRows[realIndex];
   if (!row) return;
   const srcUrl = getVideoSourceUrl(row);
@@ -3816,11 +4130,14 @@ function playLocal(realIndex, fromPopState = false) {
   stopAmbientGlow(true);
   momentsMenu.classList.remove('open');
   momentsBtn.classList.remove('active-panel');
+  if ($('settingsMenu').classList.contains('open')) renderSettings();
   $('seekMarks').innerHTML = '';
   const savedTime = Number(watchedPos(row)) || 0;
   const applyResumeTime = () => {
     const dur = isFinite(video.duration) && video.duration > 0 ? video.duration : (Number(row.seconds) || 0);
-    if (savedTime > 0 && (!dur || savedTime < (dur - 3))) {
+    if (startAt !== null) {
+      video.currentTime = dur ? Math.min(startAt, Math.max(0, dur - 0.5)) : startAt;
+    } else if (savedTime > 0 && (!dur || savedTime < (dur - 3))) {
       video.currentTime = dur ? Math.min(savedTime, Math.max(0, dur - 0.5)) : savedTime;
     } else {
       video.currentTime = 0;
@@ -3930,6 +4247,7 @@ function clearPlaylist() {
   if (playlistObserver) playlistObserver.disconnect();
   unobserveLazy($('upnextList'));
   $('upnextList').innerHTML = '';
+  revokeRetiredThumbs();
   playlistShown = 0;
 }
 
@@ -4208,7 +4526,18 @@ function togglePip() {
   else if (video.requestPictureInPicture) video.requestPictureInPicture().catch(err => console.warn('[pip]', err.name, err.message));
 }
 
-const subLabel = code => code === 'orig' ? t('subs.orig') : code.toUpperCase();
+function langName(code) {
+  try {
+    return new Intl.DisplayNames([lang], { type: 'language' }).of(code);
+  } catch {
+    return code.toUpperCase();
+  }
+}
+function subLabel(code) {
+  if (code !== 'orig') return langName(code);
+  const spoken = mergedRows[currentPlayingIndex]?.subLang;
+  return t('subs.orig') + (spoken ? ` (${langName(spoken)})` : '');
+}
 const activeSubCode = () => (mergedRows[currentPlayingIndex]?.subs || []).some(s => s.code === subChoice) ? subChoice : 'off';
 
 function renderCues() {
@@ -4262,11 +4591,14 @@ video.textTracks.addEventListener('change', applySubChoice);
 for (const type of ['webkitbeginfullscreen', 'webkitendfullscreen', 'enterpictureinpicture', 'leavepictureinpicture']) video.addEventListener(type, applySubChoice);
 
 function renderSubsMenu() {
-  const codes = ['off', ...(mergedRows[currentPlayingIndex]?.subs || []).map(s => s.code)];
+  const subs = mergedRows[currentPlayingIndex]?.subs || [];
+  const codes = ['off', ...subs.map(s => s.code)];
   const active = activeSubCode();
   subsMenu.innerHTML = `<div class="menu-title">${t('subs.title')}</div><div class="menu-pills">` +
     codes.map(c => `<button type="button" class="menu-pill ${c === active ? 'active' : ''}" data-sub="${c}">${c === 'off' ? t('subs.off') : subLabel(c)}</button>`).join('') +
-    `</div><div class="menu-title cue-head">${t('cue.title')}<button type="button" class="menu-pill" data-cue-reset ${Object.keys(CUE_DEFAULTS).every(k => cueStyle[k] === CUE_DEFAULTS[k]) ? 'disabled' : ''}>${t('cue.reset')}</button></div><div class="cue-rows">` +
+    '</div>' +
+    subs.filter(s => s.state).map(s => `<div class="sub-state ${s.state === 'stale' ? 'is-stale' : ''}">${subLabel(s.code)}: ${t('subs.' + s.state)}</div>`).join('') +
+    `<div class="menu-title cue-head">${t('cue.title')}<button type="button" class="menu-pill" data-cue-reset ${Object.keys(CUE_DEFAULTS).every(k => cueStyle[k] === CUE_DEFAULTS[k]) ? 'disabled' : ''}>${t('cue.reset')}</button></div><div class="cue-rows">` +
     Object.entries(CUE_OPTIONS).map(([k, values]) => `<span>${t('cue.' + k)}</span><div class="menu-pills">` +
       values.map(v => `<button type="button" class="menu-pill ${v === cueStyle[k] ? 'active' : ''}" data-cue="${k}" data-value="${v}">${k === 'opacity' ? v + '%' : t('cue.' + v)}</button>`).join('') +
       '</div>').join('') +
@@ -4274,6 +4606,7 @@ function renderSubsMenu() {
 }
 
 function renderSettings() {
+  const { fixable } = mergedRows[currentPlayingIndex];
   const pill = (attr, label, active) =>
     `<button type="button" class="menu-pill ${active ? 'active' : ''}" ${attr}>${label}</button>`;
   const toggleRow = (id, title, sub, active) => `
@@ -4314,8 +4647,58 @@ function renderSettings() {
     '</div>' +
     `<div class="menu-title">${t('settings.tone')}</div>` +
     '<div class="menu-pills">' +
-      tones.map(t => pill(`data-tone="${t.id}"`, t.label, toneMode === t.id)).join('') +
-    '</div>';
+      tones.map(tone => pill(`data-tone="${tone.id}"`, tone.label, toneMode === tone.id)).join('') +
+    '</div>' +
+    `<div class="menu-title">${t('copy.title')}</div>` +
+    '<div class="menu-pills">' +
+      pill('data-copy="time"', t('copy.time'), false) +
+      pill(`data-copy="fix" ${fixable ? '' : 'disabled'}`, t('copy.fix'), false) +
+    '</div>' +
+    `<div class="sub-state">${t(fixable ? 'copy.hint' : 'copy.noTrack')}</div>`;
+}
+
+const FIX_MAX_SEC = 30, FIX_AROUND_SEC = 10;
+const cliTime = sec => clock(sec).padStart(5, '0');
+
+function fixRange() {
+  if (loopB !== null) return [Math.floor(loopA), Math.ceil(loopB)];
+  const now = Math.floor(video.currentTime);
+  return [Math.max(0, now - FIX_AROUND_SEC), now + FIX_AROUND_SEC];
+}
+
+function copyFixCommand() {
+  const [from, to] = fixRange();
+  if (to - from > FIX_MAX_SEC) {
+    flash(t('flash.tooLong', { n: FIX_MAX_SEC }));
+    return;
+  }
+  const range = `${cliTime(from)}-${cliTime(to)}`;
+  copyText(`.\\localreel.exe sub --fix ${mergedRows[currentPlayingIndex].subId} --from ${cliTime(from)} --to ${cliTime(to)}`, `--fix ${range}`);
+}
+
+// A page on http://<LAN address> has no navigator.clipboard, so the older command is the only way there.
+async function copyText(text, shown) {
+  let ok = false;
+  try {
+    if (navigator.clipboard) {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    }
+  } catch (e) {
+    console.warn('[copy]', e.name, e.message);
+  }
+  if (!ok) {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.readOnly = true;
+    area.style.cssText = 'position:absolute;top:0;left:0;width:1px;height:1px;opacity:0';
+    player.append(area);
+    area.select();
+    ok = document.execCommand('copy');
+    area.remove();
+    player.focus({ preventScroll: true });
+  }
+  flash(ok ? t('flash.copied', { text: shown }) : t('flash.copyFailed'));
 }
 
 function handleSettingsAction(target) {
@@ -4329,6 +4712,11 @@ function handleSettingsAction(target) {
   }
   const b = target.closest('button');
   if (!b) return false;
+  if (b.dataset.copy) {
+    if (b.dataset.copy === 'fix') copyFixCommand();
+    else copyText(cliTime(video.currentTime), cliTime(video.currentTime));
+    return true;
+  }
   if (b.dataset.rate) {
     setRate(Number(b.dataset.rate));
   } else if (b.dataset.fit) {
@@ -4521,22 +4909,24 @@ function clearTapAndClickTimers() {
   }
 }
 
-function runOverlayOrPlayAction() {
-  if ($('settingsMenu').classList.contains('open')) {
-    $('settingsMenu').classList.remove('open');
-    return;
-  }
-  if (subsMenu.classList.contains('open')) {
-    subsMenu.classList.remove('open');
-    return;
-  }
-  if (momentsMenu.classList.contains('open')) {
-    momentsMenu.classList.remove('open');
-    momentsBtn.classList.remove('active-panel');
-    return;
-  }
-  togglePlay();
+function closeOpenMenu() {
+  const menu = [$('settingsMenu'), subsMenu, momentsMenu].find(m => m.classList.contains('open'));
+  if (!menu) return false;
+  menu.classList.remove('open');
+  if (menu === momentsMenu) momentsBtn.classList.remove('active-panel');
+  return true;
 }
+
+function runOverlayOrPlayAction() {
+  if (!closeOpenMenu()) togglePlay();
+}
+
+// Taps and clicks on the picture close the menu through runOverlayOrPlayAction; closing it here too would also toggle playback.
+document.addEventListener('click', e => {
+  const area = e.target.closest('.player-msg, #player');
+  if (area === player && (e.target !== player || isTouchEvent(e))) return;
+  if (closeOpenMenu()) wake();
+}, true);
 
 function isIgnoredSurfaceTarget(target) {
   if (!target || !(target instanceof Element)) return true;
@@ -4643,7 +5033,31 @@ function seekRatio(e) {
   const r = seekBar.getBoundingClientRect();
   return Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
 }
+
+const TIP_SEEK_MS = 90;
+let tipTarget = null, tipTimer = 0, tipSeekAt = 0;
+
+function seekTipVideo() {
+  tipTimer = 0;
+  if (tipTarget === null || tipVideo.readyState < 1 || tipVideo.seeking) return;
+  tipVideo.currentTime = tipTarget;
+  tipTarget = null;
+  tipSeekAt = performance.now();
+}
+
+function queueTipSeek(time) {
+  tipTarget = time;
+  if (!tipTimer) tipTimer = setTimeout(seekTipVideo, TIP_SEEK_MS - (performance.now() - tipSeekAt));
+}
+
+function cancelTipSeek() {
+  clearTimeout(tipTimer);
+  tipTimer = 0;
+  tipTarget = null;
+}
+
 function releaseTipVideo() {
+  cancelTipSeek();
   seekTip.classList.remove('video-ready', 'has-frame');
   if (tipVideo.getAttribute('src')) unloadVideo(tipVideo);
 }
@@ -4653,7 +5067,11 @@ function loadTipVideo() {
   const url = video.getAttribute('src');
   if (url && !tipVideo.getAttribute('src') && !(row && row.sprite && getThumbAssetUrl(row))) tipVideo.src = url;
 }
-tipVideo.addEventListener('seeked', () => seekTip.classList.add('video-ready'));
+tipVideo.addEventListener('loadedmetadata', () => { if (tipTarget !== null) queueTipSeek(tipTarget); });
+tipVideo.addEventListener('seeked', () => {
+  seekTip.classList.add('video-ready');
+  if (tipTarget !== null) queueTipSeek(tipTarget);
+});
 tipVideo.addEventListener('error', () => seekTip.classList.remove('video-ready'));
 
 function showTipFrame(t) {
@@ -4692,13 +5110,13 @@ seekBar.addEventListener('pointermove', e => {
   seekTip.style.left = Math.min(w - 82, Math.max(82, ratio * w)) + 'px';
   $('tipTime').textContent = mark ? `${t('moments.item', { n: mark.no })} • ${clock(time)}` : clock(time);
   showTipFrame(time);
-  if (tipVideo.readyState >= 1 && !tipVideo.seeking) tipVideo.currentTime = time;
+  if (tipVideo.getAttribute('src')) queueTipSeek(time);
   if (dragging) { video.currentTime = time; updateTime(); }
 });
-const endDrag = () => { dragging = false; seekBar.classList.remove('drag'); wake(); };
+const endDrag = () => { dragging = false; seekBar.classList.remove('drag'); cancelTipSeek(); wake(); };
 seekBar.addEventListener('pointerup', endDrag);
 seekBar.addEventListener('pointercancel', endDrag);
-seekBar.addEventListener('pointerleave', () => { $('seekHover').style.width = '0'; });
+seekBar.addEventListener('pointerleave', () => { $('seekHover').style.width = '0'; cancelTipSeek(); });
 
 $('prevBtn').onclick = () => playAdjacent(-1);
 $('playBtn').onclick = togglePlay;
@@ -4733,10 +5151,7 @@ document.addEventListener('keydown', e => {
     f: toggleFullscreen, t: toggleTheater, i: togglePip,
     '>': () => setRate(Math.min(2, rate + 0.25)), '<': () => setRate(Math.max(0.25, rate - 0.25)),
     Escape: () => {
-      if (momentsMenu.classList.contains('open')) {
-        momentsMenu.classList.remove('open');
-        momentsBtn.classList.remove('active-panel');
-      } else if (!document.fullscreenElement) closePlayer();
+      if (!e.repeat && !closeOpenMenu() && !document.fullscreenElement) closePlayer();
     }
   };
   let run = actions[k];

@@ -243,6 +243,12 @@ std::string sha256_hex16(std::string_view msg) {
   return s.hex(2);
 }
 
+std::string sha256_hex(std::string_view msg) {
+  Sha256 s;
+  s.update(msg.data(), msg.size());
+  return s.hex(8);
+}
+
 std::string sha256_file_hex(const fs::path& p) {
   std::FILE* f = os::open_read(p);
   if (!f) return {};
@@ -255,7 +261,7 @@ std::string sha256_file_hex(const fs::path& p) {
   return bad ? std::string() : s.hex(8);
 }
 
-std::string read_file(const fs::path& p) {
+std::string read_bytes(const fs::path& p) {
   std::FILE* f = os::open_read(p);
   if (!f) throw std::runtime_error("cannot open " + u8s(p));
   std::string s;
@@ -265,6 +271,11 @@ std::string read_file(const fs::path& p) {
   bool bad = std::ferror(f) != 0;
   std::fclose(f);
   if (bad) throw std::runtime_error("cannot read " + u8s(p));
+  return s;
+}
+
+std::string read_file(const fs::path& p) {
+  std::string s = read_bytes(p);
   if (s.compare(0, 3, "\xEF\xBB\xBF") == 0) s.erase(0, 3);
   return s;
 }
@@ -274,9 +285,16 @@ void write_atomic(const fs::path& p, const std::string& data) {
   part += ".part";
   std::FILE* f = os::open_write(part);
   bool ok = f && std::fwrite(data.data(), 1, data.size(), f) == data.size() && os::flush_to_disk(f);
-  if (f && std::fclose(f) != 0) ok = false;
-  if (!ok) throw std::runtime_error("cannot write " + u8s(part));
-  fs::rename(part, p);
+  std::error_code ec = ok ? std::error_code() : os::last_error();
+  if (f && std::fclose(f) != 0 && ok) {
+    ok = false;
+    ec = os::last_error();
+  }
+  if (ok) fs::rename(part, p, ec);
+  if (ok && !ec) return;
+  std::error_code ec2;
+  fs::remove(part, ec2);
+  throw std::runtime_error("cannot write " + u8s(p) + ": " + ec.message());
 }
 
 void warn(const std::string& msg) {

@@ -324,6 +324,16 @@ std::vector<CatalogItem> load_catalog(const fs::path& root, std::string& excelFo
   return items;
 }
 
+const char* source_state_name(SubSource s) {
+  switch (s) {
+    case SubSource::Fresh: return "fresh";
+    case SubSource::Stale: return "stale";
+    case SubSource::Legacy: return "legacy";
+    case SubSource::Unknown: break;
+  }
+  return "unknown";
+}
+
 struct Video {
   std::string rel, origRel, name, mime, hash, folder;
   std::uintmax_t size = 0;
@@ -416,6 +426,7 @@ void generate_catalog(const fs::path& root, const Manifest& m, bool cleanUp) {
   bool indexDirty = false;
   std::set<std::string> live;
   std::string files;
+  std::string texts;
   std::size_t n = 0;
   for (const Video& v : videos) {
     n++;
@@ -475,12 +486,31 @@ void generate_catalog(const fs::path& root, const Manifest& m, bool cleanUp) {
     files += std::string(",\"sprite\":") + (isSprite ? "true" : "false") + ",\"times\":[";
     for (std::size_t i = 0; i < times.size(); i++) files += (i ? "," : "") + fmt_double(times[i]);
     files += "],\"duration\":" + std::to_string((long long)std::floor(durSec)) + ",\"subs\":[";
+    std::string subState, subLang;
     if (auto is = subs.find(v.hash); is != subs.end())
       for (std::size_t i = 0; i < is->second.size(); i++) {
+        const std::string& code = is->second[i];
         if (i) files += ',';
-        json_str(files, std::string(THUMB_DIR) + "/" + v.hash + "." + is->second[i] + ".vtt");
+        json_str(files, std::string(THUMB_DIR) + "/" + v.hash + "." + code + ".vtt");
+        try {
+          std::string data = read_file(thumbDir / (v.hash + "." + code + ".vtt"));
+          if (code == "orig") subLang = sub_track_lang(data);
+          texts += texts.empty() ? "\n" : ",\n";
+          json_str(texts, v.hash + "." + code);
+          texts += ':';
+          json_str(texts, data);
+        } catch (const std::exception& e) {
+          warn(v.hash + ": the " + code + " subtitles are not in the text search: " + e.what());
+        }
+        if (code == "orig") continue;
+        if (!subState.empty()) subState += ',';
+        json_str(subState, code);
+        subState += ':';
+        json_str(subState, source_state_name(sub_source_state(thumbDir, v.hash, code)));
       }
-    files += "]}";
+    files += "],\"subState\":{" + subState + "},\"subLang\":";
+    json_str(files, subLang);
+    files += "}";
   }
   if (cleanUp) remove_parts(thumbDir);
 
@@ -520,12 +550,19 @@ void generate_catalog(const fs::path& root, const Manifest& m, bool cleanUp) {
   }
   if (indexDirty || !fs::exists(indexPath, ec)) write_index(indexPath, index);
 
+  // A separate file, so that the page loads the text only when somebody searches it. A page opened as a file can load scripts but not .vtt.
+  std::string script = texts.empty() ? std::string() : "localreelSubtitles({" + texts + "\n});\n";
+  if (script.empty()) fs::remove(thumbDir / SUB_TEXT, ec);
+  else write_atomic(thumbDir / SUB_TEXT, script);
+
   std::string payload = "{\"root\":";
   json_str(payload, u8s(root.filename()));
   payload += ",\"excelSource\":";
   json_str(payload, excelFound);
   payload += ",\"scannedAt\":";
   json_str(payload, os::local_time());
+  payload += ",\"subText\":";
+  json_str(payload, script.empty() ? script : sha256_hex16(script));
   payload += ",\"catalog\":[";
   for (std::size_t i = 0; i < catalog.size(); i++) {
     const CatalogItem& c = catalog[i];

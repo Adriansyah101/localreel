@@ -77,6 +77,7 @@ std::string allowed_type(const std::string& rel) {
   std::string hash, code;
   if (top == THUMB_DIR && rel.size() > 12 && rel.find('/', 12) == std::string::npos && sub_track_name(std::string_view(rel).substr(12), hash, code))
     return "text/vtt; charset=utf-8";
+  if (top == THUMB_DIR && rel.compare(top.size(), std::string::npos, std::string("/") + SUB_TEXT) == 0) return "text/javascript; charset=utf-8";
   if (top == "src" || rel.front() == '.' || rel.find("/.") != std::string::npos) return {};
   std::string mime = stealth_mime(rel);
   if (!mime.empty()) return mime;
@@ -324,7 +325,7 @@ int run_server(const fs::path& root, int port) {
   std::printf("- The phone must be on the same Wi-Fi / network as the PC.\n");
   std::printf("- The URL contains an access token; anyone with the full URL can open the catalog.\n");
   std::printf("  Delete \"token\" from %s/options.json to issue a new one.\n", THUMB_DIR);
-  std::printf("- Only the catalog page, videos, .dat sprites, .vtt subtitles, Artist-main photos and registered disguised files are served.\n");
+  std::printf("- Only the catalog page, videos, .dat sprites, .vtt subtitles and their search text, Artist-main photos and registered disguised files are served.\n");
   std::printf("- Stop the server with Ctrl+C (CLI) or the Stop Server button (GUI).\n");
   std::printf("========================================================\n\n");
   std::fflush(stdout);

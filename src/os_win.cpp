@@ -323,6 +323,20 @@ bool flush_to_disk(std::FILE* f) {
   return std::fflush(f) == 0 && _commit(_fileno(f)) == 0;
 }
 
+// FlushFileBuffers accepts a folder handle only with write access and backup semantics.
+bool sync_dir(const fs::path& dir) {
+  HANDLE h = CreateFileW(dir.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  bool ok = FlushFileBuffers(h) != 0;
+  CloseHandle(h);
+  return ok;
+}
+
+std::error_code last_error() {
+  return {int(GetLastError()), std::system_category()};
+}
+
 bool seek(std::FILE* f, std::uint64_t off) {
   return _fseeki64(f, std::int64_t(off), SEEK_SET) == 0;
 }
