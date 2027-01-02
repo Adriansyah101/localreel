@@ -1,11 +1,18 @@
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <map>
+#include <mutex>
+#include <semaphore>
 #include <set>
 #include <stdexcept>
+#include <thread>
 
 #include "core.hpp"
 
@@ -81,6 +88,51 @@ void write_index(const fs::path& p, const std::map<std::string, IndexEntry>& idx
 struct Tools {
   fs::path ffmpeg, ffprobe;
 };
+
+constexpr const char* FAILED_SPRITES = "sprite_failures.json";
+constexpr int MAX_TRIES = 3;
+// A stopped scan makes at most about this many previews again.
+constexpr int PREVIEWS_PER_SAVE = 5;
+
+// How often FFmpeg made no preview of a video. It counts only for the same video file and the same FFmpeg.
+struct Failure {
+  int count = 0;
+  std::string files;
+};
+
+std::string file_state(const fs::path& p) {
+  std::error_code ec;
+  fs::path real = fs::canonical(p, ec);
+  if (ec) real = p;
+  return std::to_string(file_size_or0(real)) + "|" + std::to_string(os::mtime_ticks(real));
+}
+
+std::map<std::string, Failure> read_failures(const fs::path& p) {
+  std::map<std::string, Failure> out;
+  std::error_code ec;
+  Json j;
+  if (!fs::exists(p, ec) || !json_parse(read_file(p), j)) return out;
+  for (const auto& [hash, e] : j.o)
+    if (const Json* n = e.get("count"); n && n->kind == Json::Num) out[hash] = {int(std::clamp(n->n, 0.0, double(MAX_TRIES))), e.str("files")};
+  return out;
+}
+
+void write_failures(const fs::path& p, const std::map<std::string, Failure>& failures) {
+  std::error_code ec;
+  if (failures.empty()) {
+    fs::remove(p, ec);
+    return;
+  }
+  std::string o = "{";
+  for (const auto& [hash, f] : failures) {
+    o += o.size() > 1 ? ",\n  " : "\n  ";
+    json_str(o, hash);
+    o += ": {\"count\": " + std::to_string(f.count) + ", \"files\": ";
+    json_str(o, f.files);
+    o += "}";
+  }
+  write_atomic(p, o + "\n}\n");
+}
 
 double video_duration(const Tools& tl, const fs::path& video) {
   std::string raw = !tl.ffprobe.empty()
@@ -173,7 +225,7 @@ bool sheet_ok(const fs::path& p) {
 }
 
 bool build_sprite(const Tools& tl, const fs::path& video, const fs::path& datPath, double durSec,
-                  const std::string& hash, std::vector<double>& times) {
+                  const std::string& hash, std::vector<double>& times, std::string& log) {
   double effDur = std::isfinite(durSec) && durSec > 1.0 ? durSec : 30.0;
   double safeMin = std::min(std::max(0.5, effDur * 0.05), std::max(0.5, effDur * 0.4));
   double safeMax = std::max(safeMin + 0.5, effDur * 0.95);
@@ -223,14 +275,12 @@ bool build_sprite(const Tools& tl, const fs::path& video, const fs::path& datPat
     ok = sheet_ok(sheet);
     if (ok) {
       std::fill(at16, at16 + 16, mid);
-      std::printf("[INFO] %s: per-moment seek failed, sprite uses 1 frame at 45%% of the duration.\n", hash.c_str());
+      log = "[INFO] " + hash + ": per-moment seek failed, sprite uses 1 frame at 45% of the duration.\n";
     }
   }
-  if (!ok) {
-    warn(hash + ": sprite not created (ffmpeg produced no frame); it will be retried on the next run.");
-    return false;
-  }
-  fs::rename(sheet, datPath);
+  if (!ok) return false;
+  int wait = FILE_WAIT_MS;
+  if (std::error_code ec = os::move_file(sheet, datPath, true, wait)) throw std::runtime_error("cannot replace " + u8s(datPath) + ": " + ec.message());
   times.assign(at16 + 1, at16 + 16);
   return true;
 }
@@ -254,7 +304,8 @@ std::string dat_owner(const std::string& name) {
 }
 
 std::string track_owner(std::string name) {
-  if (name.ends_with(".skip")) name.replace(name.size() - 5, 5, ".vtt");
+  for (std::string_view ext : {".skip", ".partial"})
+    if (name.ends_with(ext)) name.replace(name.size() - ext.size(), ext.size(), ".vtt");
   std::string hash, code;
   sub_track_name(name, hash, code);
   return hash;
@@ -339,6 +390,53 @@ struct Video {
   std::uintmax_t size = 0;
 };
 
+// What is known about the preview of one video, and what FFmpeg made of it.
+struct Preview {
+  bool datOk = false, isSprite = false, needSprite = false, needDuration = false, skipped = false, regenerated = false;
+  double durSec = 0;
+  std::vector<double> times;
+  std::string log;
+  std::exception_ptr error;
+};
+
+// Runs make() for the listed items on up to MAX_SPRITE_JOBS threads, in their order. wait() returns when that item is ready.
+class Workers {
+ public:
+  Workers(int count, std::vector<std::size_t> items, std::function<void(std::size_t)> make) : items(std::move(items)), make(std::move(make)) {
+    for (int i = 0; i < count; i++) threads.emplace_back([this] { work(); });
+  }
+  ~Workers() { stop = true; }
+  Workers(const Workers&) = delete;
+  Workers& operator=(const Workers&) = delete;
+  void wait(std::size_t item) {
+    std::unique_lock<std::mutex> lock(mu);
+    ready.wait(lock, [&] { return done.count(item) != 0; });
+  }
+
+ private:
+  void work() {
+    for (;;) {
+      std::size_t i = next++;
+      if (stop || i >= items.size()) return;
+      make(items[i]);
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        done.insert(items[i]);
+      }
+      ready.notify_all();
+    }
+  }
+  std::vector<std::size_t> items;
+  std::function<void(std::size_t)> make;
+  std::mutex mu;
+  std::condition_variable ready;
+  std::set<std::size_t> done;
+  std::atomic<std::size_t> next = 0;
+  std::atomic<bool> stop = false;
+  // Last, so that the threads end before anything they use is gone.
+  std::vector<std::jthread> threads;
+};
+
 }
 
 bool is_video_file(const Manifest& m, const std::string& rel) {
@@ -349,7 +447,7 @@ bool is_video_file(const Manifest& m, const std::string& rel) {
   return mt && (mt->opt & D_VIDEO);
 }
 
-void generate_catalog(const fs::path& root, const Manifest& m, bool cleanUp) {
+void generate_catalog(const fs::path& root, const Manifest& m, bool cleanUp, int jobs) {
   fs::path thumbDir = root / THUMB_DIR;
   fs::create_directories(thumbDir);
   if (cleanUp) {
@@ -409,11 +507,14 @@ void generate_catalog(const fs::path& root, const Manifest& m, bool cleanUp) {
   std::printf("[INFO] Found %zu video files.\n", videos.size());
 
   std::map<std::string, std::vector<std::string>> subs;
+  // Lower case, because Windows finds a file whatever the case of its name.
+  std::set<std::string> thumbNames;
   {
     std::error_code ec;
     for (const auto& e : fs::directory_iterator(thumbDir, ec)) {
-      std::string hash, code;
-      if (sub_track_name(u8s(e.path().filename()), hash, code)) subs[hash].push_back(code);
+      std::string name = u8s(e.path().filename()), hash, code;
+      if (sub_track_name(name, hash, code)) subs[hash].push_back(code);
+      thumbNames.insert(lower_ascii(name));
     }
     for (auto& [h, codes] : subs)
       std::sort(codes.begin(), codes.end(), [](const std::string& a, const std::string& b) {
@@ -424,33 +525,104 @@ void generate_catalog(const fs::path& root, const Manifest& m, bool cleanUp) {
   fs::path indexPath = thumbDir / "index.json";
   std::map<std::string, IndexEntry> index = read_index(indexPath);
   bool indexDirty = false;
+  fs::path failuresPath = thumbDir / FAILED_SPRITES;
+  std::map<std::string, Failure> failures = read_failures(failuresPath);
+  const std::string ffmpegState = tl.ffmpeg.empty() ? std::string() : file_state(tl.ffmpeg);
+  bool failuresDirty = false;
+  std::size_t skipped = 0;
+  auto sources = [&](const Video& v) { return file_state(root / u8p(v.rel)) + "|" + ffmpegState; };
+
+  auto look = [&](const Video& v) {
+    Preview p;
+    p.datOk = webp_ok(thumbDir / (v.hash + ".dat"));
+    auto it = index.find(v.hash);
+    const IndexEntry* entry = it != index.end() ? &it->second : nullptr;
+    p.isSprite = entry && entry->v == 4 && entry->t.size() == 15 && p.datOk;
+    p.needSprite = !p.isSprite && !tl.ffmpeg.empty();
+    if (p.isSprite) p.times = entry->t;
+    if (entry && std::isfinite(entry->d) && entry->d > 0) p.durSec = entry->d;
+    if (p.needSprite)
+      if (auto f = failures.find(v.hash); f != failures.end() && f->second.count >= MAX_TRIES && f->second.files == sources(v)) {
+        p.needSprite = false;
+        p.skipped = true;
+      }
+    p.needDuration = p.durSec <= 0 && !p.isSprite && !p.skipped && (!tl.ffprobe.empty() || p.needSprite);
+    return p;
+  };
+  // The only part that runs in several threads at once. It changes nothing but its own Preview and the .dat file of that video.
+  std::counting_semaphore<MAX_SPRITE_JOBS> slots(jobs);
+  auto make = [&](const Video& v, Preview& p) {
+    slots.acquire();
+    try {
+      if (p.needDuration) p.durSec = video_duration(tl, root / u8p(v.rel));
+      if (p.needSprite) p.regenerated = build_sprite(tl, root / u8p(v.rel), thumbDir / (v.hash + ".dat"), p.durSec, v.hash, p.times, p.log);
+    } catch (...) {
+      p.error = std::current_exception();
+    }
+    slots.release();
+  };
+
+  // Copies of one file share their hash and preview. Only the first is made ahead; the others then find what it left.
+  std::vector<Preview> previews(videos.size());
+  std::vector<std::size_t> queue;
   std::set<std::string> live;
+  std::vector<bool> copy(videos.size());
+  for (std::size_t i = 0; i < videos.size(); i++) {
+    copy[i] = !live.insert(videos[i].hash).second;
+    if (copy[i]) continue;
+    previews[i] = look(videos[i]);
+    if (previews[i].needDuration || previews[i].needSprite) queue.push_back(i);
+  }
+  bool threaded = jobs > 1 && queue.size() > 1;
+  Workers workers(threaded ? jobs : 0, queue, [&](std::size_t i) { make(videos[i], previews[i]); });
+
+  auto save = [&] {
+    std::error_code ec;
+    if (indexDirty || !fs::exists(indexPath, ec)) write_index(indexPath, index);
+    if (failuresDirty) write_failures(failuresPath, failures);
+    indexDirty = failuresDirty = false;
+  };
+
   std::string files;
   std::string texts;
   std::size_t n = 0;
+  int unsaved = 0;
   for (const Video& v : videos) {
+    Preview& p = previews[n];
+    bool second = copy[n];
+    if (second) p = look(v);
     n++;
-    live.insert(v.hash);
-    fs::path datPath = thumbDir / (v.hash + ".dat");
-    bool datOk = webp_ok(datPath);
-    auto it = index.find(v.hash);
-    const IndexEntry* entry = it != index.end() ? &it->second : nullptr;
-    bool isSprite = entry && entry->v == 4 && entry->t.size() == 15 && datOk;
-    bool needSprite = !isSprite && !tl.ffmpeg.empty();
-    std::vector<double> times;
-    if (isSprite) times = entry->t;
-    double durSec = entry && std::isfinite(entry->d) && entry->d > 0 ? entry->d : 0.0;
-    if (durSec <= 0 && !isSprite && (!tl.ffprobe.empty() || needSprite)) durSec = video_duration(tl, root / u8p(v.rel));
-
-    bool regenerated = false;
-    if (needSprite) {
+    if (p.needSprite) {
       std::printf("[%zu/%zu] (%zu%%) %s - Building 15 non-black moments\n", n, videos.size(), n * 100 / videos.size(), v.hash.c_str());
       std::fflush(stdout);
-      if (build_sprite(tl, root / u8p(v.rel), datPath, durSec, v.hash, times)) {
-        isSprite = true;
-        regenerated = true;
+    }
+    if (p.needDuration || p.needSprite) {
+      if (threaded && !second) workers.wait(n - 1);
+      else make(v, p);
+    }
+    if (p.error) std::rethrow_exception(p.error);
+    std::printf("%s", p.log.c_str());
+    if (p.skipped) skipped++;
+    if (p.needSprite) {
+      failuresDirty = failuresDirty || !p.regenerated || failures.count(v.hash);
+      if (p.regenerated) {
+        failures.erase(v.hash);
+      } else {
+        Failure& f = failures[v.hash];
+        std::string now = sources(v);
+        if (f.files != now) f = {0, now};
+        f.count++;
+        warn(v.hash + ": sprite not created (ffmpeg produced no frame); " +
+             (f.count < MAX_TRIES ? "it will be retried on the next run."
+                                  : "it failed " + std::to_string(MAX_TRIES) + " times and is not tried again until the video or FFmpeg changes."));
       }
     }
+    fs::path datPath = thumbDir / (v.hash + ".dat");
+    auto it = index.find(v.hash);
+    const IndexEntry* entry = it != index.end() ? &it->second : nullptr;
+    bool datOk = p.datOk, regenerated = p.regenerated, isSprite = p.isSprite || regenerated;
+    std::vector<double> times = std::move(p.times);
+    double durSec = p.durSec;
     if (durSec <= 0 && !times.empty()) {
       double mx = *std::max_element(times.begin(), times.end());
       if (std::isfinite(mx) && mx > 0) durSec = std::ceil(mx);
@@ -459,6 +631,7 @@ void generate_catalog(const fs::path& root, const Manifest& m, bool cleanUp) {
       std::vector<std::string> old{"_p.dat", "_p2.dat", ".dur"};
       for (int i = 1; i <= 15; i++) old.push_back((i < 10 ? "_r0" : "_r") + std::to_string(i) + ".dat");
       for (const auto& suffix : old) {
+        if (!thumbNames.count(v.hash + suffix)) continue;
         std::error_code ec2;
         fs::remove(thumbDir / (v.hash + suffix), ec2);
       }
@@ -468,8 +641,12 @@ void generate_catalog(const fs::path& root, const Manifest& m, bool cleanUp) {
       index[v.hash] = IndexEntry{durSec, newV, times};
       indexDirty = true;
     }
+    if (p.needSprite && ++unsaved == PREVIEWS_PER_SAVE) {
+      save();
+      unsaved = 0;
+    }
 
-    bool hasDat = webp_ok(datPath);
+    bool hasDat = regenerated ? webp_ok(datPath) : datOk;
     files += files.empty() ? "{" : ",{";
     files += "\"folder\":";
     json_str(files, v.folder);
@@ -513,9 +690,13 @@ void generate_catalog(const fs::path& root, const Manifest& m, bool cleanUp) {
     files += "}";
   }
   if (cleanUp) remove_parts(thumbDir);
+  if (skipped)
+    std::printf("[INFO] Skipped the previews of %zu videos that failed %d times. They are tried again when the video or FFmpeg changes.\n", skipped,
+                MAX_TRIES);
 
   std::error_code ec;
   if (!videos.empty()) {
+    if (std::erase_if(failures, [&](const auto& f) { return !live.count(f.first); })) failuresDirty = true;
     std::size_t orphanFiles = 0, orphanKeys = 0, orphanTracks = 0;
     for (const auto& e : fs::directory_iterator(thumbDir, ec)) {
       std::string owner = dat_owner(u8s(e.path().filename()));
@@ -548,7 +729,7 @@ void generate_catalog(const fs::path& root, const Manifest& m, bool cleanUp) {
   } else {
     std::printf("[INFO] Cache cleanup skipped because no videos were found.\n");
   }
-  if (indexDirty || !fs::exists(indexPath, ec)) write_index(indexPath, index);
+  save();
 
   // A separate file, so that the page loads the text only when somebody searches it. A page opened as a file can load scripts but not .vtt.
   std::string script = texts.empty() ? std::string() : "localreelSubtitles({" + texts + "\n});\n";
@@ -592,7 +773,13 @@ void generate_catalog(const fs::path& root, const Manifest& m, bool cleanUp) {
   std::size_t at = html.find(marker);
   if (at == std::string::npos) throw std::runtime_error("Template marker not found in the HTML.");
   html.replace(at, marker.size(), payload);
-  write_atomic(root / OUTPUT_HTML, html);
+  try {
+    write_atomic(root / OUTPUT_HTML, html);
+  } catch (const std::exception& e) {
+    throw std::runtime_error(std::string(e.what()) + "\n  " + OUTPUT_HTML +
+                             " still shows what was there before. The names and subtitles are saved. Close the program that has the page open, "
+                             "then start scan to update it.");
+  }
   std::printf("[DONE] Built %s (%zu videos, %zu titles, %zu artist photos).\n", OUTPUT_HTML, videos.size(),
               catalog.size(), artists.size());
 }

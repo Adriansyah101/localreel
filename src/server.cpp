@@ -14,6 +14,10 @@ constexpr std::size_t CHUNK = 64 * 1024;
 constexpr int MAX_WRONG_TOKENS = 10;
 constexpr std::chrono::seconds WRONG_TOKEN_WINDOW{60};
 constexpr std::chrono::milliseconds ACCEPT_RETRY_DELAY{100};
+// Each connection has a thread. A browser uses about 6, so this is enough for ten devices; more of them wait until one is free.
+constexpr std::size_t MAX_CLIENTS = 64;
+// A request that takes longer to arrive ends its connection, so that nobody can hold all of them without asking for anything.
+std::chrono::milliseconds g_requestTime{30000};
 
 fs::path g_root;
 fs::path g_canonRoot;
@@ -29,8 +33,9 @@ struct {
 
 struct {
   std::mutex mu;
-  std::condition_variable idle;
-  bool stop = false;
+  // Notified for everything below.
+  std::condition_variable changed;
+  bool stop = false, askingFirewall = false;
   int port = 0;
   std::vector<os::sock_t> clients;
 } g_run;
@@ -191,8 +196,26 @@ bool ip_blocked(std::uint32_t ip, bool wrongToken) {
   return false;
 }
 
-bool respond(os::sock_t s, std::uint32_t ip, const std::string& target, const std::string& rangeHeader, bool withBody) {
-  std::string path = target.substr(0, target.find_first_of("?#"));
+// The header lines that change the answer.
+struct Request {
+  std::string target, range, ifRange, ifNoneMatch;
+};
+
+bool lists_tag(std::string_view list, std::string_view tag) {
+  while (!list.empty()) {
+    std::size_t comma = list.find(',');
+    std::string_view one = list.substr(0, comma);
+    while (!one.empty() && (one.front() == ' ' || one.front() == '\t')) one.remove_prefix(1);
+    while (!one.empty() && (one.back() == ' ' || one.back() == '\t')) one.remove_suffix(1);
+    if (one.starts_with("W/")) one.remove_prefix(2);
+    if (one == "*" || one == tag) return true;
+    list.remove_prefix(comma == std::string_view::npos ? list.size() : comma + 1);
+  }
+  return false;
+}
+
+bool respond(os::sock_t s, std::uint32_t ip, const Request& req, bool withBody) {
+  std::string path = req.target.substr(0, req.target.find_first_of("?#"));
   if (ip_blocked(ip, is_wrong_token(path)))
     return send_simple(s, "429 Too Many Requests", "Retry-After: " + std::to_string(WRONG_TOKEN_WINDOW.count()) + "\r\n", "", withBody);
   std::string prefix = "/" + g_token + "/";
@@ -205,12 +228,21 @@ bool respond(os::sock_t s, std::uint32_t ip, const std::string& target, const st
   if (path == "/") rel = resolve(OUTPUT_HTML, full);
   else if (path.size() > 1 && path[0] == '/' && url_decode(std::string_view(path).substr(1), decoded)) rel = resolve(decoded, full);
   if (!rel.empty()) ctype = allowed_type(rel);
-  std::error_code ec;
-  std::uint64_t size = ctype.empty() ? 0 : fs::file_size(full, ec);
-  std::FILE* f = ctype.empty() || ec ? nullptr : os::open_read(full);
+  // Pages, pictures and subtitles are kept by the phone, which then only asks whether they changed. Videos are as before.
+  bool kept = !ctype.empty() && !ctype.starts_with("video/") && !ctype.starts_with("audio/");
+  // Read before the file is opened: when it is replaced in between, the tag fits neither file and the next request gets the new one.
+  std::int64_t time = kept ? os::mtime_ticks(full) : 0;
+  std::FILE* f = ctype.empty() ? nullptr : os::open_read(full);
   if (!f) return send_simple(s, "404 Not Found", "Content-Type: text/plain; charset=utf-8\r\n", "404 Not Found", withBody);
+  std::uint64_t size = os::open_size(f);
+  std::string tag = "\"" + std::to_string(size) + "-" + std::to_string(time) + "\"";
+  std::string keep = kept ? "ETag: " + tag + "\r\nCache-Control: no-cache\r\n" : std::string();
+  if (kept && lists_tag(req.ifNoneMatch, tag)) {
+    std::fclose(f);
+    return send_str(s, "HTTP/1.1 304 Not Modified\r\n" + keep + "\r\n");
+  }
 
-  Range r = parse_range(rangeHeader, size);
+  Range r = parse_range(kept && !req.ifRange.empty() && req.ifRange != tag ? std::string() : req.range, size);
   std::string h = r.status == 206 ? "HTTP/1.1 206 Partial Content\r\n" : r.status == 416 ? "HTTP/1.1 416 Range Not Satisfiable\r\n" : "HTTP/1.1 200 OK\r\n";
   h += "Content-Length: " + std::to_string(r.len) + "\r\nAccept-Ranges: bytes\r\n";
   if (r.status == 416) {
@@ -220,8 +252,7 @@ bool respond(os::sock_t s, std::uint32_t ip, const std::string& target, const st
   h += "Content-Type: " + ctype + "\r\n";
   if (r.status == 206)
     h += "Content-Range: bytes " + std::to_string(r.start) + "-" + std::to_string(r.start + r.len - 1) + "/" + std::to_string(size) + "\r\n";
-  if (rel == OUTPUT_HTML) h += "Cache-Control: no-cache\r\n";
-  h += "\r\n";
+  h += keep + "\r\n";
   bool ok = send_str(s, h);
   if (ok && withBody && r.len > 0) {
     std::vector<char> buf(CHUNK);
@@ -245,8 +276,9 @@ void serve_conn(os::sock_t s) {
   char tmp[8192];
   for (;;) {
     std::size_t end;
+    auto start = std::chrono::steady_clock::now();
     while ((end = buf.find("\r\n\r\n")) == std::string::npos) {
-      if (buf.size() > 32 * 1024) return;
+      if (buf.size() > 32 * 1024 || std::chrono::steady_clock::now() - start > g_requestTime) return;
       long n = os::recv_some(s, tmp, sizeof tmp);
       if (n <= 0) return;
       buf.append(tmp, std::size_t(n));
@@ -257,8 +289,8 @@ void serve_conn(os::sock_t s) {
     std::string line = head.substr(0, eol);
     std::size_t sp1 = line.find(' '), sp2 = line.rfind(' ');
     if (sp1 == std::string::npos || sp2 == sp1) break;
-    std::string method = line.substr(0, sp1), target = line.substr(sp1 + 1, sp2 - sp1 - 1), version = line.substr(sp2 + 1);
-    std::string range, connection;
+    std::string method = line.substr(0, sp1), version = line.substr(sp2 + 1), connection;
+    Request req{line.substr(sp1 + 1, sp2 - sp1 - 1), {}, {}, {}};
     bool hasBody = false;
     for (std::size_t p = eol; p != std::string::npos && p < head.size();) {
       std::size_t next = head.find("\r\n", p + 2);
@@ -269,14 +301,16 @@ void serve_conn(os::sock_t s) {
       std::string name = lower_ascii(hl.substr(0, colon));
       std::string value = hl.substr(colon + 1);
       while (!value.empty() && value.front() == ' ') value.erase(0, 1);
-      if (name == "range") range = value;
+      if (name == "range") req.range = value;
+      else if (name == "if-range") req.ifRange = value;
+      else if (name == "if-none-match") req.ifNoneMatch = value;
       else if (name == "connection") connection = lower_ascii(value);
       else if ((name == "content-length" && value != "0") || name == "transfer-encoding") hasBody = true;
     }
     bool keep = version == "HTTP/1.1" ? connection != "close" : connection == "keep-alive";
     bool ok;
     if (method == "GET" || method == "HEAD") {
-      ok = respond(s, ip, target, range, method == "GET");
+      ok = respond(s, ip, req, method == "GET");
     } else {
       ok = send_simple(s, "501 Not Implemented", "Connection: close\r\n", "", true);
       keep = false;
@@ -289,14 +323,37 @@ void release(os::sock_t s) {
   {
     std::lock_guard<std::mutex> lock(g_run.mu);
     g_run.clients.erase(std::find(g_run.clients.begin(), g_run.clients.end(), s));
-    if (g_run.clients.empty()) g_run.idle.notify_all();
+    g_run.changed.notify_all();
   }
   os::close_sock(s);
 }
 
 void handle(os::sock_t s) {
-  serve_conn(s);
+  // It ends this connection and not the server.
+  try {
+    serve_conn(s);
+  } catch (const std::exception& e) {
+    warn(std::string("A connection was closed: ") + e.what());
+  }
   release(s);
+}
+
+// The question of Windows about the firewall stays open until somebody answers it, so it has its own thread and Stop does not wait
+// for it. Returns false when the server was stopped meanwhile.
+bool firewall_done(int port, const std::vector<os::LanAddr>& lan) {
+  std::unique_lock<std::mutex> lock(g_run.mu);
+  // The question of a server that was stopped can still be open.
+  g_run.changed.wait(lock, [] { return g_run.stop || !g_run.askingFirewall; });
+  if (g_run.stop) return false;
+  g_run.askingFirewall = true;
+  std::thread([port, lan] {
+    os::prepare_firewall(port, lan);
+    std::lock_guard<std::mutex> done(g_run.mu);
+    g_run.askingFirewall = false;
+    g_run.changed.notify_all();
+  }).detach();
+  g_run.changed.wait(lock, [] { return g_run.stop || !g_run.askingFirewall; });
+  return !g_run.stop;
 }
 
 int run_server(const fs::path& root, int port) {
@@ -309,6 +366,17 @@ int run_server(const fs::path& root, int port) {
   }
   if (!fs::exists(root / OUTPUT_HTML, ec)) {
     warn(std::string("\"") + OUTPUT_HTML + "\" does not exist yet. Run \"localreel scan\" first.");
+  }
+  // First, so that nobody is asked about the firewall for a port that another program has.
+  std::string err;
+  if (!os::net_init()) {
+    std::printf("[ERROR] Socket initialization failed.\n");
+    return 1;
+  }
+  os::sock_t ls = os::bind_tcp(port, err);
+  if (ls == os::BAD_SOCK) {
+    std::printf("[ERROR] Cannot open port %d: %s\n", port, err.c_str());
+    return 1;
   }
   g_token = server_token(root);
   std::string local = "http://localhost:" + std::to_string(port) + "/" + g_token + "/";
@@ -329,15 +397,13 @@ int run_server(const fs::path& root, int port) {
   std::printf("- Stop the server with Ctrl+C (CLI) or the Stop Server button (GUI).\n");
   std::printf("========================================================\n\n");
   std::fflush(stdout);
-  os::prepare_firewall(port, lan);
-
-  std::string err;
-  if (!os::net_init()) {
-    std::printf("[ERROR] Socket initialization failed.\n");
-    return 1;
+  if (!firewall_done(port, lan)) {
+    os::close_sock(ls);
+    std::printf("[INFO] Server stopped.\n");
+    return 0;
   }
-  os::sock_t ls = os::listen_tcp(port, err);
-  if (ls == os::BAD_SOCK) {
+  if (!os::listen_tcp(ls, err)) {
+    os::close_sock(ls);
     std::printf("[ERROR] Cannot open port %d: %s\n", port, err.c_str());
     return 1;
   }
@@ -353,6 +419,11 @@ int run_server(const fs::path& root, int port) {
     os::open_target(local);
   }
   while (!stop) {
+    {
+      std::unique_lock<std::mutex> lock(g_run.mu);
+      g_run.changed.wait(lock, [] { return g_run.stop || g_run.clients.size() < MAX_CLIENTS; });
+      if (g_run.stop) break;
+    }
     os::sock_t c = os::accept_conn(ls);
     std::unique_lock<std::mutex> lock(g_run.mu);
     stop = g_run.stop;
@@ -373,7 +444,7 @@ int run_server(const fs::path& root, int port) {
   os::close_sock(ls);
   {
     std::unique_lock<std::mutex> lock(g_run.mu);
-    g_run.idle.wait(lock, [] { return g_run.clients.empty(); });
+    g_run.changed.wait(lock, [] { return g_run.clients.empty(); });
   }
   std::printf("[INFO] Server stopped.\n");
   return 0;
@@ -395,7 +466,10 @@ void serve_stop() {
     std::lock_guard<std::mutex> lock(g_run.mu);
     g_run.stop = true;
     port = g_run.port;
-    for (os::sock_t c : g_run.clients) os::shutdown_sock(c);
   }
+  // First, while the port still listens: a connection to a closed one takes Windows 2 s to refuse.
   if (port) os::wake_listener(port);
+  std::lock_guard<std::mutex> lock(g_run.mu);
+  for (os::sock_t c : g_run.clients) os::shutdown_sock(c);
+  g_run.changed.notify_all();
 }

@@ -19,7 +19,11 @@ std::string model_choices() {
 
 void usage() {
   std::printf("Usage:\n");
-  std::printf("  localreel scan [--disguise LIST]  Scan, disguise per options, build the catalog, open the browser\n");
+  std::printf("  localreel scan [--disguise LIST] [--jobs 1|2]\n");
+  std::printf("                                    Scan, disguise per options, build the catalog, open the browser. --jobs sets how many\n");
+  std::printf("                                    videos get their preview at the same time (default %d)\n", SPRITE_JOBS);
+  std::printf("  localreel scan --dry-run [--disguise LIST]\n");
+  std::printf("                                    Only list what scan would rename; writes nothing and opens no browser\n");
   std::printf("  localreel serve [--port 8080]     Local HTTP server for phone access\n");
   std::printf("  localreel restore                 Restore original names of all disguised files and folders\n");
   std::printf("  localreel sub [--model MODEL] [--lang auto|CODE] [--translate CODE] [--ollama-model NAME] [--force]\n");
@@ -55,6 +59,8 @@ void usage() {
   std::printf("  localreel sub --check-updates     Compare the installed Whisper with the newest whisper.cpp release; changes nothing\n");
   std::printf("  localreel sub --setup [--model MODEL] [--yes]\n");
   std::printf("                                    Download whisper-cli and a Whisper model into the whisper folder\n");
+  std::printf("  localreel components [--latest]   Show the installed versions of Whisper, its model, the CUDA libraries, FFmpeg and Ollama.\n");
+  std::printf("                                    --latest also asks GitHub for the newest ones; nothing is installed\n");
   std::printf("  localreel --version               Show the version\n");
   std::printf("\nLIST: comma-separated mix of webm,mp4,other-video,audio,folders,artist, or none.\n");
   std::printf("Without --disguise the last options are used (.thumbnails/options.json), default webm,artist.\n");
@@ -320,45 +326,108 @@ int run_sub(const fs::path& root, Args a) {
   return save.empty() ? subtitles(root, o) : save_profile(root, save, {a.begin() + 1, a.end()});
 }
 
-int run_scan(const fs::path& root, bool restoreMode, const std::string* disguiseArg) {
+struct ScanOptions {
+  const std::string* disguise = nullptr;
+  bool dryRun = false;
+  int jobs = SPRITE_JOBS;
+};
+
+int folder_busy(const char* command) {
+  std::printf("[ERROR] Another scan, restore or sub is running in this folder. Wait for it to finish or stop it, then start %s again.\n", command);
+  return 1;
+}
+
+// Writes nothing, so it does not create the lock file either. One that cannot be opened belongs to a running command.
+int dry_run(const fs::path& root, const ScanOptions& o, unsigned opts) {
+  std::error_code ec;
+  fs::path lock = root / THUMB_DIR / SUB_LOCK;
+  if (fs::exists(lock, ec)) {
+    std::FILE* f = os::open_read(lock);
+    if (!f) return folder_busy("scan");
+    std::fclose(f);
+  }
+  Manifest m = read_manifest(root);
+  Tree t = collect_tree(root);
+  sync_manifest(t, m);
+  if (!check_names(root, t, m, "scan", true)) return 1;
+  if (!o.disguise) opts = read_disguise_options(root);
+  std::printf("[INFO] Disguise options: %s\n", disguise_list(opts).c_str());
+  preview_disguise(root, t, m, opts);
+  return 0;
+}
+
+int scan_or_restore(const fs::path& root, bool restoreMode, const ScanOptions& o, unsigned opts) {
+  const char* command = restoreMode ? "restore" : "scan";
+  os::FileLock lock(root / THUMB_DIR / SUB_LOCK);
+  if (lock.busy) return folder_busy(command);
+  // Asked before any file gets another name, because the page would then still point to the old ones.
+  if (!os::can_replace(root / OUTPUT_HTML, FILE_WAIT_MS)) {
+    std::printf("[ERROR] %s is open in another program or read-only, so it cannot be replaced. Nothing was changed.\n"
+                "  Close that program or stop the phone server, then start %s again.\n", OUTPUT_HTML, command);
+    return 1;
+  }
+  if (!lock.held()) warn("Cannot create the lock file; temporary files and orphan subtitles are not cleaned up.");
+  Manifest m = read_manifest(root);
+  Tree t = collect_tree(root);
+  if (sync_manifest(t, m)) m.changed = true;
+  if (!check_names(root, t, m, command)) return 1;
+  if (restoreMode) {
+    restore(root, t, m);
+  } else {
+    if (o.disguise) write_disguise_options(root, opts);
+    else opts = read_disguise_options(root);
+    std::printf("[INFO] Disguise options: %s\n", disguise_list(opts).c_str());
+    disguise(root, t, m, opts);
+  }
+  generate_catalog(root, m, lock.held(), o.jobs);
+  if (!restoreMode) os::open_target(u8s(root / OUTPUT_HTML));
+  return 0;
+}
+
+int run_scan(const fs::path& root, bool restoreMode, const ScanOptions& o) {
   std::error_code ec;
   if (!fs::exists(root / TEMPLATE_HTML, ec)) {
     std::printf("[ERROR] %s not found in this folder.\n", TEMPLATE_HTML);
     return 1;
   }
   unsigned opts = 0;
-  if (disguiseArg && !parse_disguise(*disguiseArg, opts)) {
-    std::printf("[ERROR] Invalid --disguise option: %s\n", disguiseArg->c_str());
+  if (o.disguise && !parse_disguise(*o.disguise, opts)) {
+    std::printf("[ERROR] Invalid --disguise option: %s\n", o.disguise->c_str());
     usage();
     return 1;
   }
-  fs::create_directories(root / THUMB_DIR);
-  os::FileLock lock(root / THUMB_DIR / SUB_LOCK);
-  if (lock.busy) {
-    std::printf("[ERROR] Another scan, restore or sub is running in this folder. Wait for it to finish or stop it, then start %s again.\n",
-                restoreMode ? "restore" : "scan");
-    return 1;
+  if (o.dryRun) return dry_run(root, o, opts);
+  bool made = fs::create_directories(root / THUMB_DIR);
+  int rc = scan_or_restore(root, restoreMode, o, opts);
+  // A run that stopped before it did anything leaves no empty folder; remove() does not delete one with files in it.
+  if (rc && made) fs::remove(root / THUMB_DIR, ec);
+  return rc;
+}
+
+bool scan_options(const Args& a, ScanOptions& o) {
+  bool jobsGiven = false;
+  for (std::size_t i = 1; i < a.size(); i++) {
+    bool value = i + 1 < a.size();
+    if (a[i] == "--dry-run" && !o.dryRun) {
+      o.dryRun = true;
+    } else if (a[i] == "--disguise" && value && !o.disguise) {
+      o.disguise = &a[++i];
+    } else if (a[i] == "--jobs" && value && !jobsGiven && a[i + 1].size() == 1 && a[i + 1][0] >= '1' && a[i + 1][0] <= '0' + MAX_SPRITE_JOBS) {
+      o.jobs = a[++i][0] - '0';
+      jobsGiven = true;
+    } else {
+      return false;
+    }
   }
-  if (!lock.held()) warn("Cannot create the lock file; temporary files and orphan subtitles are not cleaned up.");
-  Manifest m = read_manifest(root);
-  if (restoreMode) {
-    restore(root, m);
-  } else {
-    if (disguiseArg) write_disguise_options(root, opts);
-    else opts = read_disguise_options(root);
-    std::printf("[INFO] Disguise options: %s\n", disguise_list(opts).c_str());
-    disguise(root, m, opts);
-  }
-  generate_catalog(root, m, lock.held());
-  if (!restoreMode) os::open_target(u8s(root / OUTPUT_HTML));
-  return 0;
+  return !(o.dryRun && jobsGiven);
 }
 
 int dispatch(const fs::path& root, const std::vector<std::string>& a) {
-  if (a[0] == "restore" && a.size() == 1) return run_scan(root, true, nullptr);
-  if (a[0] == "scan" && a.size() == 1) return run_scan(root, false, nullptr);
-  if (a[0] == "scan" && a.size() == 3 && a[1] == "--disguise") return run_scan(root, false, &a[2]);
+  if (a[0] == "restore" && a.size() == 1) return run_scan(root, true, {});
+  ScanOptions o;
+  if (a[0] == "scan" && scan_options(a, o)) return run_scan(root, false, o);
   if (a[0] == "sub") return run_sub(root, a);
+  if (a[0] == "components" && (a.size() == 1 || (a.size() == 2 && a[1] == "--latest"))) return list_parts(root, a.size() == 2);
   if (a[0] == "serve" && (a.size() == 1 || (a.size() == 3 && a[1] == "--port"))) {
     double p = 8080;
     if (a.size() == 3 && (!parse_double(a[2], p) || p < 1 || p > 65535 || p != double(int(p)))) {

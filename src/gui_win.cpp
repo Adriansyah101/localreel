@@ -4,6 +4,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -12,9 +15,12 @@
 #include <uxtheme.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -30,6 +36,8 @@ constexpr UINT WM_APP_SUBCHECK = WM_APP + 3;
 constexpr UINT WM_APP_UPDCHECK = WM_APP + 4;
 constexpr UINT WM_APP_UPDDONE = WM_APP + 5;
 constexpr UINT WM_APP_WHISPER = WM_APP + 6;
+constexpr UINT WM_APP_PARTS = WM_APP + 7;
+constexpr UINT WM_APP_LATEST = WM_APP + 8;
 
 constexpr COLORREF C_BG = RGB(9, 9, 11);
 constexpr COLORREF C_PANEL = RGB(18, 18, 21);
@@ -40,6 +48,12 @@ constexpr COLORREF C_ICONBOX = RGB(36, 37, 42);
 constexpr COLORREF C_TEXT = RGB(242, 242, 244);
 constexpr COLORREF C_LOG = RGB(214, 214, 220);
 constexpr COLORREF C_MUTED = RGB(150, 151, 158);
+// Secondary text on the pages in the new style, about 9:1 on the panel.
+constexpr COLORREF C_NOTE = RGB(186, 187, 195);
+constexpr COLORREF C_GOOD = RGB(104, 211, 145);
+constexpr COLORREF C_WAIT = RGB(246, 190, 88);
+constexpr COLORREF C_BAD = RGB(255, 128, 128);
+constexpr COLORREF C_CARD = RGB(27, 28, 32);
 constexpr COLORREF C_ACCENT = RGB(168, 186, 255);
 constexpr COLORREF C_ACCENT_HOT = RGB(192, 206, 255);
 constexpr COLORREF C_ON_ACCENT = RGB(20, 22, 40);
@@ -50,7 +64,7 @@ constexpr COLORREF C_DISABLED_TEXT = RGB(120, 121, 128);
 constexpr COLORREF C_RULE = RGB(58, 59, 64);
 
 constexpr wchar_t ICON_SEARCH = 0xE721, ICON_WIFI = 0xE701, ICON_UNDO = 0xE7A7, ICON_PLAY = 0xE768, ICON_STOP = 0xE71A,
-                  ICON_CC = 0xE7F0, ICON_DOWNLOAD = 0xE896, ICON_EDIT = 0xE70F;
+                  ICON_CC = 0xE7F0, ICON_DOWNLOAD = 0xE896, ICON_EDIT = 0xE70F, ICON_PARTS = 0xE950, ICON_REFRESH = 0xE72C;
 
 struct Action {
   const char* arg;
@@ -61,11 +75,14 @@ struct Action {
   const wchar_t* cmd;
 };
 
-constexpr int N_ACTIONS = 5;
+constexpr int N_ACTIONS = 6;
 constexpr int SCAN = 0;
 constexpr int SERVE = 1;
 constexpr int SUB = 3;
 constexpr int FIX = 4;
+constexpr int COMPONENTS = 5;
+// Set in lParam of WM_KEYDOWN while a key is held down.
+constexpr LPARAM KEY_REPEATED = 1 << 30;
 constexpr int HIT_BUTTON = N_ACTIONS;
 constexpr int HIT_ALL = N_ACTIONS + 1;
 constexpr int HIT_DEFAULT = N_ACTIONS + 2;
@@ -75,7 +92,10 @@ constexpr int HIT_REDO = N_ACTIONS + 5;
 constexpr int HIT_WHISPER = N_ACTIONS + 6;
 constexpr int HIT_WHISPER_BUTTON = N_ACTIONS + 7;
 constexpr int HIT_REGEN = N_ACTIONS + 8;
-constexpr int HIT_SHIFT = N_ACTIONS + 9;
+constexpr int HIT_PREVIEW = N_ACTIONS + 9;
+constexpr int HIT_SETUP = N_ACTIONS + 10;
+constexpr int HIT_PAGE = N_ACTIONS + 11;
+constexpr int HIT_SHIFT = HIT_PAGE + N_PARTS;
 
 struct Shift {
   long long ms;
@@ -84,10 +104,16 @@ struct Shift {
 constexpr int N_SHIFTS = 2;
 const Shift SHIFTS[N_SHIFTS] = {{2000, L"-2 s"}, {5000, L"-5 s"}};
 constexpr const wchar_t* REDO_LABEL = L"Redo video";
-constexpr const wchar_t* REGEN_LABEL = L"Regenerate...";
+constexpr const wchar_t* REGEN_LABEL = L"Regenerate";
+constexpr const wchar_t* PREVIEW_LABEL = L"Preview";
+constexpr const wchar_t* ALL_LABEL = L"Select all";
+constexpr const wchar_t* DEFAULT_LABEL = L"Default";
+constexpr const wchar_t* PASTE_LABEL = L"Paste";
+constexpr const wchar_t* DETAILS_LABEL = L"Details";
+constexpr const wchar_t* PAGE_LABEL = L"Release page";
 constexpr std::size_t PASTE_MAX_CHARS = 1024;
 // Longer text on the Fix page ends in an ellipsis, so the log keeps its place at the minimum window size.
-constexpr int FIX_DESC_LINES = 6;
+constexpr int FIX_CARD_LINES = 3;
 constexpr int FIX_NOTE_LINES = 3;
 // DrawText puts the ellipsis on the last of several lines only with DT_EDITCONTROL.
 constexpr UINT FIX_WRAP = DT_WORDBREAK | DT_EDITCONTROL;
@@ -97,23 +123,23 @@ constexpr int ID_UPDATE_NOW = 1000, ID_UPDATE_LATER = 1001, ID_UPDATE_SKIP = 100
 constexpr int ID_GO = 1003, ID_OTHER_SCOPE = 1004;
 const Action ACTIONS[N_ACTIONS] = {
     {"scan", ICON_SEARCH, L"Scan & Open Catalog", L"Renames files · Opens the browser",
-     L"Disguises files per the checked options, builds preview sprites and the catalog, then opens the browser. "
-     L"Files already disguised stay disguised until Restore.",
+     L"Disguises new files, makes the previews and opens the catalog. Preview only lists the new names.",
      nullptr},
     {"serve", ICON_WIFI, L"Run Local Phone Server", L"Runs until stopped · Port 8080",
-     L"Serves the catalog to phones on the same network, with Range/206 for video seeking. The LAN URLs with the access token appear in the output.",
+     L"Opens the catalog for phones on the same Wi-Fi. The address for the phone appears in the output.",
      L"localreel.exe serve --port 8080"},
     {"restore", ICON_UNDO, L"Restore Original Names", L"Renames files · No browser",
-     L"Restores the original names of disguised files and folders. Clashing names are skipped; no file is overwritten.",
+     L"Gives disguised files and folders their original names back. Nothing is overwritten.",
      L"localreel.exe restore"},
     {"sub", ICON_CC, L"Auto Subtitles", L"Optional · Needs Whisper and a capable PC",
-     L"Transcribes every video with whisper-cli in the source language below, plus a translated track when a "
-     L"target is picked. Existing subtitles are kept. Heavy GPU/CPU load; a large collection takes hours.",
+     L"Writes subtitles for every video that has none yet. It keeps the GPU or CPU busy, and a large collection takes hours.",
      nullptr},
     {"fix", ICON_EDIT, L"Fix Subtitle Part", L"One video · Up to 30 seconds",
-     L"Transcribes a short part of one video again and replaces only the subtitles in it. "
-     L"Read the times from the player, for example 02:35 to 02:55.",
+     L"Transcribes up to 30 seconds of one video again and replaces only the subtitles in it. Read the times from the player.",
      nullptr},
+    {"components", ICON_PARTS, L"Components", L"Versions of Whisper, FFmpeg and Ollama",
+     L"What LocalReel uses on this PC. Nothing is installed from here.",
+     L"localreel.exe components --latest"},
 };
 
 struct Language {
@@ -154,14 +180,22 @@ struct Button {
   bool enabled;
 };
 
+// While the loader reads the folders they are open, and Windows does not rename a folder with an open one inside.
+// The loader holds `reading` for that time and gives up soon after `stop` is set.
+struct FolderWalk {
+  std::timed_mutex reading;
+  std::atomic<bool> stop{false};
+};
+
 // Owned by the loader thread until WM_APP_SUBCHECK hands it over, so a load that outlives the window never touches g.
 struct VideoLoad {
   HWND wnd = nullptr;
   fs::path root;
-  bool full = false;
+  bool full = false, stopped = false;
+  std::shared_ptr<FolderWalk> walk;
   SubStatus sub;
   std::vector<SubVideoName> videos;
-  std::string videoError;
+  std::string videoError, statusError;
 };
 
 // Owned by its thread until WM_APP_WHISPER hands it over, for the same reason.
@@ -170,6 +204,25 @@ struct WhisperLoad {
   fs::path root;
   bool automatic = false;
   WhisperUpdate update;
+};
+
+// Both are owned by their thread until their message hands them over, for the same reason.
+struct PartsLoad {
+  HWND wnd = nullptr;
+  fs::path root;
+  SubStatus sub;
+  std::vector<PartStatus> parts;
+  std::string problem;
+};
+struct LatestLoad {
+  HWND wnd = nullptr;
+  LatestVersions latest;
+};
+
+// The status at the top of the pages Auto Subtitles and Fix Subtitle Part.
+struct Card {
+  COLORREF dot;
+  std::wstring title, detail;
 };
 
 // What a job of the Regenerate control does; any other job is TASK_NONE.
@@ -197,10 +250,11 @@ struct {
   fs::path root;
   UINT dpi = 96;
   HFONT title = nullptr, body = nullptr, bold = nullptr, caption = nullptr, head = nullptr, mono = nullptr, icon = nullptr;
-  RECT left{}, right{}, items[N_ACTIONS]{}, button{}, whisperButton{}, head_r{}, desc_r{}, cmd_r{}, model_r{}, source_r{}, opts_r{}, all_r{}, default_r{}, rule{}, out{};
-  RECT video_r{}, part_r{}, until_r{}, hint_r{}, fromBox{}, toBox{}, upd_r{}, paste_r{}, start_r{}, shift_r[N_SHIFTS]{}, note_r{}, redo_r{}, whisper_r{};
-  RECT regen_r{};
-  std::wstring scanCmd, subCmd, subDesc, fixCmd, fixDesc;
+  RECT left{}, right{}, items[N_ACTIONS]{}, button{}, whisperButton{}, previewButton{}, head_r{}, desc_r{}, cmd_r{}, model_r{}, source_r{}, opts_r{}, all_r{}, default_r{}, rule{}, out{};
+  RECT video_r{}, part_r{}, until_r{}, hint_r{}, fromBox{}, toBox{}, upd_r{}, paste_r{}, start_r{}, shift_r[N_SHIFTS]{}, note_r{}, redo_r{}, whisper_r{}, whisperNote_r{}, updNote_r{};
+  RECT regen_r{}, card_r{}, cardText_r{}, setupButton{}, parts_r[N_PARTS]{}, pages_r[N_PARTS]{}, advice_r{};
+  std::wstring scanCmd, subCmd, fixCmd;
+  Card card{}, fixCard{};
   SubStatus sub;
   std::string subProblem, subModel, fixProblem, videoError, rangeVideo;
   std::vector<SubVideoName> videos;
@@ -208,16 +262,23 @@ struct {
   std::wstring cueNote, pasteNote;
   bool cueAlert = false, pasteFailed = false;
   std::unique_ptr<VideoLoad> heldLoad;
+  std::shared_ptr<FolderWalk> walk;
   ULONGLONG loadedAt = 0;
   std::vector<std::string> modelNames;
   bool subChecked = false, modelsSet = false, loading = false, recheck = false;
   int sel = 0, hover = -1, running = -1;
+  // What Enter works on while the window itself has the focus: a HIT_ number, or -1 for the list of actions. `keys` is set while
+  // the keyboard is used; only then the focus is shown, and it stays where it is after a choice.
+  int key = -1;
+  bool keys = false;
+  HWND lastFocus = nullptr;
   bool tracking = false, stopping = false, closing = false, hasLog = false;
   const wchar_t* status = L"Ready";
   wchar_t failText[32]{};
   std::vector<std::string> jobArgs;
   HANDLE child = nullptr, childJob = nullptr;
   Task task = TASK_NONE;
+  bool capture = false;
   std::string taskOut;
   std::vector<std::string> regenArgs;
   RegenScan scan;
@@ -227,13 +288,22 @@ struct {
   std::wstring pending;
   bool posted = false;
   int updState = UPD_IDLE;
-  std::wstring updLabel, exePath;
+  std::wstring updNote, updLabel, exePath;
   UpdateRelease upd, updNext;
   UpdateCheck updNextResult = UpdateCheck::Current;
   std::string updNextDetail, updNextSkipped;
   WhisperUpdate whisper;
   std::wstring whisperLabel;
   bool whisperChecking = false, whisperAgain = false;
+  // `parts` is empty until the page Components was opened once. `partsOld` asks for a new look after a job or a hardware check.
+  std::vector<PartStatus> parts;
+  std::string partsProblem;
+  LatestVersions latest;
+  bool partsLoading = false, partsOld = true, latestChecking = false, latestKnown = false;
+  // Explains what cannot be used now; `tipFor` is the part of the window it stands for.
+  HWND tip = nullptr;
+  RECT tip_r{};
+  std::wstring tipText;
 } g;
 
 int px(int v) {
@@ -275,6 +345,8 @@ void make_fonts() {
   SendMessageW(g.edit, WM_SETFONT, WPARAM(g.mono), TRUE);
   for (HWND h : {g.source, g.video, g.fromEdit, g.toEdit}) SendMessageW(h, WM_SETFONT, WPARAM(g.body), TRUE);
   SendMessageW(g.edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(px(4), px(4)));
+  SendMessageW(g.tip, WM_SETFONT, WPARAM(g.caption), TRUE);
+  SendMessageW(g.tip, TTM_SETMAXTIPWIDTH, 0, px(360));
 }
 
 const char* sub_target() {
@@ -295,9 +367,10 @@ Button button_state() {
   if (g.updState == UPD_INSTALLING) return {L"Updating", 0, false};
   if (g.running < 0 && g.sel == FIX)
     return {g.subChecked ? L"Fix This Part" : L"Checking", g.subChecked ? ICON_EDIT : wchar_t(0), g.subChecked && g.fixProblem.empty()};
-  if (g.running < 0 && g.sel == SUB && sub_setup_state()) return {L"Setup", ICON_DOWNLOAD, true};
-  if (g.running < 0 && g.sel == SUB && (!g.subChecked || !g.subProblem.empty()))
-    return {g.subChecked ? L"Unavailable" : L"Checking", 0, false};
+  if (g.running < 0 && g.sel == SUB) return {L"Run", ICON_PLAY, g.subChecked && g.subProblem.empty()};
+  if (g.running < 0 && g.sel == COMPONENTS)
+    return {g.latestChecking ? L"Checking" : L"Check latest versions", g.latestChecking ? wchar_t(0) : ICON_REFRESH,
+            !g.latestChecking && !g.parts.empty()};
   if (g.running < 0) return {L"Run", ICON_PLAY, true};
   if (g.stopping) return {L"Stopping", 0, false};
   return {g.running == SERVE ? L"Stop Server" : L"Stop", ICON_STOP, true};
@@ -332,18 +405,24 @@ std::wstring widen(const std::string& s) {
   return w;
 }
 
+// What is known about the version, and the button next to it; without a label there is no button.
 void set_update(int state) {
   g.updState = state;
   std::wstring ver = widen(LOCALREEL_VERSION), next = widen(g.upd.version);
-  g.updLabel = state == UPD_CHECKING     ? std::wstring(L"Checking for updates...")
-               : state == UPD_CURRENT    ? L"Version " + ver + L" is the newest · Check again"
-               : state == UPD_FAILED     ? std::wstring(L"Update check failed · Try again")
-               : state == UPD_AVAILABLE  ? L"Version " + next + L" is available · Update"
-               : state == UPD_INSTALLING ? L"Updating to version " + next + L"..."
-                                         : L"Version " + ver + L" · Check for updates";
+  g.updNote = state == UPD_CHECKING     ? std::wstring(L"Checking for updates...")
+              : state == UPD_CURRENT    ? L"Version " + ver + L" is the newest"
+              : state == UPD_FAILED     ? std::wstring(L"Update check failed")
+              : state == UPD_AVAILABLE  ? L"Version " + next + L" is available"
+              : state == UPD_INSTALLING ? L"Updating to version " + next + L"..."
+                                        : L"Version " + ver;
+  g.updLabel = state == UPD_CHECKING || state == UPD_INSTALLING ? L""
+               : state == UPD_CURRENT                           ? L"Check again"
+               : state == UPD_FAILED                            ? L"Try again"
+               : state == UPD_AVAILABLE                         ? L"Update"
+                                                                : L"Check for updates";
 }
 
-// The version link also checks Whisper, so it is locked with the other Whisper controls.
+// The button next to the version also checks Whisper, so it is locked with the other Whisper controls.
 bool update_clickable() {
   return g.updState != UPD_CHECKING && g.updState != UPD_INSTALLING && g.task == TASK_NONE;
 }
@@ -411,6 +490,8 @@ std::vector<std::string> redo_args() {
 }
 
 std::string fix_problem() {
+  // Without models there was no check, and the reason is in subProblem.
+  if (g.sub.models.empty()) return g.subProblem;
   std::string p = sub_problem(g.sub, g.subModel, {});
   if (!p.empty()) return p;
   if (!g.videoError.empty()) return "Cannot list the videos: " + g.videoError;
@@ -504,16 +585,23 @@ std::wstring fix_note() {
   return g.cueAlert && !g.pasteFailed ? g.cueNote + L" " + g.pasteNote : g.pasteNote;
 }
 
+Card fix_card() {
+  std::wstring known = track_language() + scan_note();
+  if (!g.subChecked) return {C_MUTED, L"Checking this PC...", L"Looking for Whisper, its models and FFmpeg."};
+  if (g.fixProblem.empty()) return {C_GOOD, L"Ready to fix this part", sub_run_model(g.sub, g.subModel, {}).filename().wstring() + L"." + known};
+  if (g.sub.models.empty() || !sub_problem(g.sub, g.subModel, {}).empty()) return {C_BAD, L"Whisper is not ready", widen(g.fixProblem)};
+  if (!g.videoError.empty()) return {C_BAD, L"The videos cannot be listed", widen(g.videoError)};
+  if (g.videos.empty()) return {C_WAIT, L"No video has subtitles yet", L"Run Auto Subtitles first; its videos are listed here afterwards."};
+  if (!fix_video()) return {C_WAIT, L"Choose a video", L"The list holds the videos that Auto Subtitles has finished."};
+  return {C_WAIT, L"Choose the part", widen(g.fixProblem) + known};
+}
+
 void update_fix() {
   update_cue_note();
   g.fixProblem = g.subChecked ? fix_problem() : std::string();
   g.fixCmd = L"localreel.exe";
   for (const std::string& a : fix_args()) g.fixCmd += L" " + widen(a);
-  g.fixDesc = std::wstring(ACTIONS[FIX].desc) + L"\n" +
-              (!g.subChecked           ? std::wstring(L"Checking hardware and tools...")
-               : !g.fixProblem.empty() ? widen(g.fixProblem)
-                                       : L"Ready (" + sub_run_model(g.sub, g.subModel, {}).filename().wstring() + L").") +
-              track_language() + scan_note();
+  g.fixCard = fix_card();
 }
 
 void load_cues() {
@@ -555,39 +643,63 @@ void fill_videos(VideoLoad& d) {
   clear_stale_range();
 }
 
+Card sub_card() {
+  const SubStatus& s = g.sub;
+  if (!g.subChecked) return {C_MUTED, L"Checking this PC...", L"Looking for Whisper, its models and FFmpeg."};
+  if (g.subProblem.empty())
+    return {C_GOOD, L"Whisper is ready",
+            sub_run_model(s, g.subModel, sub_target()).filename().wstring() + L"\n" +
+                (s.gpu.empty() ? std::wstring(L"No NVIDIA GPU") : widen(s.gpu) + L", " + std::to_wstring(s.vramMB) + L" MB") + L" · " +
+                std::to_wstring(s.hw.ramMB) + L" MB RAM · " + std::to_wstring(s.hw.threads) + L" threads"};
+  if (sub_setup_state()) {
+    SetupBytes b = sub_setup_bytes(s, g.subModel);
+    std::string model = g.subModel.empty() ? std::string("model") : "model " + g.subModel;
+    std::string parts = b.whisper && b.model ? " (Whisper " + mb_text(b.whisper) + ", " + model + " " + mb_text(b.model) + ")" : "";
+    return {C_WAIT, s.whisper.empty() ? L"Whisper is not installed" : L"The " + widen(model) + L" is not downloaded",
+            L"Setup downloads " + widen(mb_text(b.whisper + b.model) + parts) + L" and checks it by SHA-256." +
+                (s.ffmpeg.empty() ? L" FFmpeg is missing too: put it next to localreel or on PATH." : L"")};
+  }
+  return {C_BAD, s.models.empty()                               ? L"This PC could not be checked"
+                 : !s.gpuOk && !s.cpuOk                         ? L"This PC does not meet the requirements"
+                 : !sub_problem(s, g.subModel, {}).empty()      ? (s.ffmpeg.empty() ? L"FFmpeg is missing" : L"Whisper cannot run")
+                                                                : L"This model cannot translate to English",
+          widen(g.subProblem)};
+}
+
 void update_sub() {
   update_fix();
   if (!g.sub.models.empty()) g.subProblem = sub_problem(g.sub, g.subModel, sub_target());
   g.subCmd = L"localreel.exe";
   for (const std::string& a : sub_args()) g.subCmd += L" " + widen(a);
-  g.subDesc = std::wstring(ACTIONS[SUB].desc) + L"\n";
-  if (!g.subChecked) {
-    g.subDesc += L"Checking hardware and tools...";
-    return;
-  }
-  const SubStatus& s = g.sub;
-  g.subDesc += L"This PC: " + std::to_wstring(s.hw.ramMB) + L" MB RAM, " + std::to_wstring(s.hw.threads) + L" threads, " +
-               (s.gpu.empty() ? std::wstring(L"no NVIDIA GPU") : widen(s.gpu) + L" (" + std::to_wstring(s.vramMB) + L" MB)") + L". ";
-  g.subDesc += !g.subProblem.empty() ? widen(g.subProblem)
-                                     : L"Ready (" + sub_run_model(s, g.subModel, sub_target()).filename().wstring() + L").";
+  g.card = sub_card();
 }
 
+// A download shows its size; where two columns have no room for the long label, the short one is used.
+std::wstring model_label(const SubModel& m, bool full) {
+  std::wstring name = widen(m.name) + L" · ";
+  if (m.installed) return name + L"ready";
+  return name + std::to_wstring((m.bytes + (1u << 19)) >> 20) + (full ? L" MB download" : L" MB");
+}
+
+// A model that is not in the list of LocalReel keeps the label it got from its file.
+std::wstring model_label(std::size_t i, bool full) {
+  for (const SubModel& m : g.sub.models)
+    if (m.name == g.modelNames[i]) return model_label(m, full);
+  return g.sub.model.filename().wstring() + L" · ready";
+}
 void fill_models() {
   std::string preset;
   bool known = false, keep = false;
-  std::vector<std::wstring> labels;
   g.modelNames.clear();
   for (const SubModel& m : g.sub.models) {
     bool chosen = g.sub.model.filename() == m.file;
     if (m.supported) {
-      labels.push_back(widen(m.name) + (m.installed ? L" · ready" : L" · not downloaded"));
       g.modelNames.push_back(m.name);
       if (chosen || (m.installed && !known)) preset = m.name;
     }
     known = known || chosen;
   }
   if (!g.modelNames.empty() && !g.sub.model.empty() && !known) {
-    labels.push_back(g.sub.model.filename().wstring() + L" · ready");
     g.modelNames.push_back("");
   } else if (preset.empty()) {
     preset = sub_recommended_model(g.sub);
@@ -596,18 +708,28 @@ void fill_models() {
   if (!g.modelsSet || !keep) g.subModel = preset;
   g.modelsSet = true;
   for (std::size_t i = 0; i < g.modelNames.size(); i++) {
-    SetWindowTextW(g.models[i], labels[i].c_str());
+    SetWindowTextW(g.models[i], model_label(i, true).c_str());
     SendMessageW(g.models[i], BM_SETCHECK, g.modelNames[i] == g.subModel ? BST_CHECKED : BST_UNCHECKED, 0);
   }
 }
 
 DWORD WINAPI load_videos(LPVOID p) {
   std::unique_ptr<VideoLoad> d(static_cast<VideoLoad*>(p));
-  if (d->full) d->sub = sub_status(d->root);
+  // An exception that leaves a thread would end the whole program.
   try {
-    d->videos = sub_fixable_videos(d->root);
+    if (d->full) d->sub = sub_status(d->root);
   } catch (const std::exception& e) {
-    d->videoError = e.what();
+    d->sub = {};
+    d->statusError = std::string("The hardware and tools could not be checked: ") + e.what();
+  }
+  {
+    std::lock_guard<std::timed_mutex> lock(d->walk->reading);
+    try {
+      if (!d->walk->stop) d->videos = sub_fixable_videos(d->root, &d->walk->stop);
+    } catch (const std::exception& e) {
+      d->videoError = e.what();
+    }
+    d->stopped = d->walk->stop;
   }
   if (PostMessageW(d->wnd, WM_APP_SUBCHECK, 0, LPARAM(d.get()))) d.release();
   return 0;
@@ -618,6 +740,8 @@ bool start_load(bool full) {
   d->wnd = g.wnd;
   d->root = g.root;
   d->full = full;
+  d->walk = std::make_shared<FolderWalk>();
+  g.walk = d->walk;
   HANDLE t = CreateThread(nullptr, 0, load_videos, d.get(), 0, nullptr);
   if (!t) return false;
   d.release();
@@ -626,7 +750,77 @@ bool start_load(bool full) {
   return true;
 }
 
+// Returns when no folder is open any more. A drive that does not answer is not waited for; then a rename may fail as before.
+void stop_walk() {
+  if (!g.walk) return;
+  g.walk->stop = true;
+  if (g.walk->reading.try_lock_for(std::chrono::seconds(2))) g.walk->reading.unlock();
+}
+
+bool only_lists_names(const std::vector<std::string>& args) {
+  return args[0] == "scan" && std::find(args.begin(), args.end(), "--dry-run") != args.end();
+}
+
+bool renames_files(const std::vector<std::string>& args) {
+  return (args[0] == "scan" || args[0] == "restore") && !only_lists_names(args);
+}
+
+DWORD WINAPI load_parts(LPVOID p) {
+  std::unique_ptr<PartsLoad> d(static_cast<PartsLoad*>(p));
+  try {
+    d->parts = part_status(d->root, d->sub);
+  } catch (const std::exception& e) {
+    d->problem = std::string("The installed versions could not be read: ") + e.what();
+  }
+  if (PostMessageW(d->wnd, WM_APP_PARTS, 0, LPARAM(d.get()))) d.release();
+  return 0;
+}
+
+// Only for the page Components, because it starts Whisper and FFmpeg for their versions.
+void refresh_parts() {
+  if (g.sel != COMPONENTS || !g.subChecked || !g.partsOld || g.partsLoading || !accepts_input()) return;
+  auto d = std::make_unique<PartsLoad>();
+  d->wnd = g.wnd;
+  d->root = g.root;
+  d->sub = g.sub;
+  HANDLE t = CreateThread(nullptr, 0, load_parts, d.get(), 0, nullptr);
+  if (!t) {
+    g.partsProblem = "The installed versions could not be read (thread creation failed).";
+    return;
+  }
+  d.release();
+  CloseHandle(t);
+  g.partsLoading = true;
+  g.partsOld = false;
+}
+
+DWORD WINAPI load_latest(LPVOID p) {
+  std::unique_ptr<LatestLoad> d(static_cast<LatestLoad*>(p));
+  try {
+    d->latest = latest_versions();
+  } catch (const std::exception& e) {
+    for (std::string& problem : d->latest.problem) problem = e.what();
+  }
+  if (PostMessageW(d->wnd, WM_APP_LATEST, 0, LPARAM(d.get()))) d.release();
+  return 0;
+}
+
+// Runs only when its button is pressed.
+void start_latest_check() {
+  auto d = std::make_unique<LatestLoad>();
+  d->wnd = g.wnd;
+  HANDLE t = CreateThread(nullptr, 0, load_latest, d.get(), 0, nullptr);
+  if (!t) {
+    g.partsProblem = "The newest versions could not be checked (thread creation failed).";
+    return;
+  }
+  d.release();
+  CloseHandle(t);
+  g.latestChecking = true;
+}
+
 void start_sub_check() {
+  g.partsOld = true;
   g.subChecked = false;
   if (g.loading) {
     g.recheck = true;
@@ -674,10 +868,6 @@ const wchar_t* action_cmd(int i) {
   return i == SCAN ? g.scanCmd.c_str() : i == SUB ? g.subCmd.c_str() : i == FIX ? g.fixCmd.c_str() : ACTIONS[i].cmd;
 }
 
-const wchar_t* action_desc(int i) {
-  return i == SUB ? g.subDesc.c_str() : i == FIX ? g.fixDesc.c_str() : ACTIONS[i].desc;
-}
-
 int text_height(HDC dc, HFONT f, const wchar_t* s, int width, UINT flags = DT_WORDBREAK) {
   RECT r{0, 0, width, 0};
   SelectObject(dc, f);
@@ -699,16 +889,94 @@ void place(HWND h, int x, int y, int w, int height) {
   SetWindowPos(h, nullptr, x, y, w, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
 }
 
+int text_width(HDC dc, HFONT f, const std::wstring& s) {
+  SIZE size;
+  SelectObject(dc, f);
+  GetTextExtentPoint32W(dc, s.c_str(), int(s.size()), &size);
+  return size.cx;
+}
+
+constexpr const wchar_t* SETUP_LABEL = L"Setup";
+
+const Card& shown_card() {
+  return g.sel == FIX ? g.fixCard : g.card;
+}
+
+int layout_card(HDC dc, int x, int y, int w) {
+  const Card& card = shown_card();
+  int pad = px(12), left = x + pad + px(18), right = x + w - pad;
+  g.setupButton = {};
+  bool setup = g.sel == SUB && sub_setup_state();
+  int bw = text_width(dc, g.bold, SETUP_LABEL) + px(56), bh = px(34);
+  if (setup) right -= bw + pad;
+  int detail = g.sel == FIX ? fix_height(dc, card.detail.c_str(), right - left, FIX_CARD_LINES)
+                            : text_height(dc, g.caption, card.detail.c_str(), right - left, FIX_WRAP);
+  int h = text_height(dc, g.bold, card.title.c_str(), right - left) + px(2) + detail;
+  if (h < bh) h = bh;
+  g.card_r = {x, y, x + w, y + h + px(20)};
+  g.cardText_r = {left, y + px(10), right, y + px(10) + h};
+  int mid = (g.card_r.top + g.card_r.bottom) / 2;
+  if (setup) g.setupButton = {right + pad, mid - bh / 2, right + pad + bw, mid - bh / 2 + bh};
+  return g.card_r.bottom;
+}
+
+// Every button except the main ones: the same look, and as high as the row it is in.
+RECT small_button(HDC dc, const wchar_t* label, int x, int y, int h) {
+  return {x, y, x + text_width(dc, g.caption, label) + px(20), y + h};
+}
+
+RECT small_button_left_of(HDC dc, const wchar_t* label, int right, int y, int h) {
+  return {right - text_width(dc, g.caption, label) - px(20), y, right, y + h};
+}
+
+// As high as a field, because most of them stand next to one.
+int row_button_height() {
+  RECT r;
+  GetWindowRect(g.source, &r);
+  return r.bottom - r.top;
+}
+
+std::wstring sentence(std::string s) {
+  if (!s.empty() && s[0] >= 'a' && s[0] <= 'z') s[0] = char(s[0] - 'a' + 'A');
+  return widen(s);
+}
+
+std::wstring part_text(int i) {
+  if (g.parts.empty()) return g.partsProblem.empty() ? std::wstring(L"Checking...") : L"Not known";
+  const PartStatus& p = g.parts[std::size_t(i)];
+  std::wstring s = i == PART_MODEL && p.state == PartStatus::Found ? widen(p.text) : sentence(p.text);
+  if (p.state == PartStatus::Missing && (i == PART_WHISPER || i == PART_MODEL)) s += L" · Setup is on the page Auto Subtitles";
+  if (g.latestKnown) s += L"\nNewest: " + widen(part_latest_text(i, p, g.latest));
+  return s;
+}
+
+std::wstring parts_note() {
+  if (!g.partsProblem.empty()) return widen(g.partsProblem);
+  if (g.latestKnown && g.latest.offline)
+    return L"No connection to GitHub, so the newest versions are not known. Check the internet and try again. Everything else works without it.";
+  return widen(parts_advice());
+}
+
+int layout_parts(HDC dc, int x, int y, int w) {
+  int left = x + px(18), nameH = text_height(dc, g.bold, L"W", w), ch = row_button_height();
+  for (int i = 0; i < N_PARTS; i++) {
+    int h = nameH + px(1) + text_height(dc, g.caption, part_text(i).c_str(), x + w - left);
+    g.parts_r[i] = {x, y, x + w, y + h};
+    g.pages_r[i] = small_button_left_of(dc, PAGE_LABEL, x + w, y - px(3), ch);
+    y += h + px(13);
+  }
+  g.advice_r = {x, y, x + w, y + text_height(dc, g.caption, parts_note().c_str(), w)};
+  return g.advice_r.bottom;
+}
+
 void layout() {
   RECT c;
   GetClientRect(g.wnd, &c);
   HDC dc = GetDC(g.wnd);
-  int m = px(8);
-  SIZE us;
-  SelectObject(dc, g.caption);
-  GetTextExtentPoint32W(dc, g.updLabel.c_str(), int(g.updLabel.size()), &us);
-  int uw = us.cx < c.right - px(220) ? us.cx : c.right - px(220);
-  g.upd_r = {c.right - px(16) - uw, px(14), c.right - px(16), px(38)};
+  int m = px(8), ch = row_button_height(), edge = c.right - px(16);
+  g.upd_r = {edge, px(14), edge, px(14) + ch};
+  if (!g.updLabel.empty()) g.upd_r = small_button_left_of(dc, g.updLabel.c_str(), edge, px(14), ch);
+  g.updNote_r = {px(180), px(14), g.upd_r.left - (g.updLabel.empty() ? 0 : px(10)), px(14) + ch};
   g.left = {m, px(76), m + px(290), c.bottom - m};
   g.right = {g.left.right + px(14), g.left.top, c.right - m, c.bottom - m};
 
@@ -722,74 +990,61 @@ void layout() {
   }
 
   Button b = button_state();
-  SIZE ls;
-  SelectObject(dc, g.bold);
-  GetTextExtentPoint32W(dc, b.label, lstrlenW(b.label), &ls);
-  int bw = ls.cx + px(32) + (b.icon ? px(24) : 0);
-  g.button = {g.right.right - px(16) - bw, g.right.top + px(16), g.right.right - px(16), g.right.top + px(16) + px(34)};
-
+  int bw = text_width(dc, g.bold, b.label) + px(32) + (b.icon ? px(24) : 0), headH = px(34);
+  g.button = {g.right.right - px(16) - bw, g.right.top + px(16), g.right.right - px(16), g.right.top + px(16) + headH};
   int headRight = g.button.left;
-  if (g.sel == SUB) {
-    const wchar_t* label = whisper_button_label();
-    SelectObject(dc, g.caption);
-    GetTextExtentPoint32W(dc, label, lstrlenW(label), &ls);
-    g.whisperButton = {headRight - px(8) - ls.cx - px(20), g.button.top, headRight - px(8), g.button.bottom};
-    headRight = g.whisperButton.left;
+  if (g.sel == SUB || g.sel == SCAN) {
+    RECT& second = g.sel == SUB ? g.whisperButton : g.previewButton;
+    second = small_button_left_of(dc, g.sel == SUB ? whisper_button_label() : PREVIEW_LABEL, headRight - px(8), g.button.top, headH);
+    headRight = second.left;
   }
 
+  // Every page: title, description, status, choices, the command that they make, then the log.
   const Action& a = ACTIONS[g.sel];
-  int x = g.right.left + px(16), w = headRight - px(16) - x;
-  int top = g.right.top + px(16);
-  g.head_r = {x, top, x + w, top + text_height(dc, g.head, a.title, w)};
   bool scan = g.sel == SCAN, sub = g.sel == SUB, fix = g.sel == FIX;
-  // These two pages have the most controls; the log only fits at the minimum window size with less spacing.
-  bool tight = sub || fix;
-  int descY = g.head_r.bottom + px(4);
-  if (tight) {
-    w = g.button.right - x;
-    if (descY < g.button.bottom + px(6)) descY = g.button.bottom + px(6);
-  }
-  int descH = fix ? fix_height(dc, action_desc(g.sel), w, FIX_DESC_LINES) : text_height(dc, g.caption, action_desc(g.sel), w);
-  g.desc_r = {x, descY, x + w, descY + descH};
-  const wchar_t* cmd = action_cmd(g.sel);
-  g.cmd_r = {x, g.desc_r.bottom + px(2), x + w, g.desc_r.bottom + px(2) + text_height(dc, g.mono, cmd, w)};
-  int bottom = g.cmd_r.bottom > g.button.bottom ? g.cmd_r.bottom : g.button.bottom;
+  int x = g.right.left + px(16), full = g.button.right - x, top = g.right.top + px(16);
+  int headW = headRight - px(16) - x;
+  g.head_r = {x, top, x + headW, top + text_height(dc, g.head, a.title, headW)};
+  int descY = std::max(int(g.head_r.bottom) + px(4), int(g.button.bottom) + px(6));
+  g.desc_r = {x, descY, x + full, descY + text_height(dc, g.caption, a.desc, full)};
+  int bottom = g.desc_r.bottom;
+  if (sub || fix) bottom = layout_card(dc, x, bottom + px(8), full);
+  if (g.sel == COMPONENTS) bottom = layout_parts(dc, x, bottom + px(14), full);
   g.whisper_r = {};
   if (sub && !g.whisperLabel.empty()) {
-    SIZE s;
-    SelectObject(dc, g.caption);
-    GetTextExtentPoint32W(dc, g.whisperLabel.c_str(), int(g.whisperLabel.size()), &s);
-    g.whisper_r = {x, bottom + px(4), x + (s.cx < w ? s.cx : w), bottom + px(4) + s.cy};
+    int ty = bottom + px(6), details = text_width(dc, g.caption, DETAILS_LABEL) + px(20);
+    int tw = std::min(text_width(dc, g.caption, g.whisperLabel), full - details - px(10));
+    g.whisperNote_r = {x, ty, x + tw, ty + ch};
+    g.whisper_r = small_button(dc, DETAILS_LABEL, x + tw + px(10), ty, ch);
     bottom = g.whisper_r.bottom;
   }
   if (scan) {
-    int full = g.right.right - px(16) - x, ly = bottom + px(16);
-    int lh = text_height(dc, g.caption, L"Options", full);
-    SIZE s;
-    SelectObject(dc, g.caption);
-    GetTextExtentPoint32W(dc, L"Default", lstrlenW(L"Default"), &s);
-    g.default_r = {x + full - s.cx, ly, x + full, ly + lh};
-    GetTextExtentPoint32W(dc, L"Select all", lstrlenW(L"Select all"), &s);
-    g.all_r = {g.default_r.left - px(16) - s.cx, ly, g.default_r.left - px(16), ly + lh};
-    g.opts_r = {x, ly, g.all_r.left - px(8), ly + lh};
-    int col = full / 2, row = px(28), gy = ly + lh + px(6);
+    int ly = bottom + px(12);
+    g.default_r = small_button_left_of(dc, DEFAULT_LABEL, x + full, ly, ch);
+    g.all_r = small_button_left_of(dc, ALL_LABEL, g.default_r.left - px(8), ly, ch);
+    g.opts_r = {x, ly, g.all_r.left - px(8), ly + ch};
+    int col = full / 2, row = px(28), gy = ly + ch + px(6);
     for (int i = 0; i < N_OPTS; i++) place(g.checks[i], x + (i % 2) * col, gy + (i / 2) * row, col - px(8), row);
     bottom = gy + (N_OPTS + 1) / 2 * row;
   }
-  if (tight) {
-    int gap = px(6), full = g.right.right - px(16) - x, ly = bottom + px(10);
+  if (sub || fix) {
+    int gap = px(6), ly = bottom + px(10);
     int lh = text_height(dc, g.caption, L"Translate to", full), row = px(22);
     int n = int(g.modelNames.size());
     if (n) {
-      int widest = 0;
-      SelectObject(dc, g.body);
+      auto columns = [&](bool longLabels) {
+        int widest = 0;
+        for (int i = 0; i < n; i++) widest = std::max(widest, text_width(dc, g.body, model_label(std::size_t(i), longLabels)));
+        return full / (widest + px(36));
+      };
+      bool longLabels = columns(true) >= 2;
+      int cols = columns(longLabels);
+      // Set only when it differs, because a new text makes the button draw itself again.
       for (int i = 0; i < n; i++) {
-        wchar_t label[128];
-        SIZE s;
-        GetTextExtentPoint32W(dc, label, GetWindowTextW(g.models[i], label, 128), &s);
-        if (s.cx > widest) widest = s.cx;
+        wchar_t now[128];
+        GetWindowTextW(g.models[i], now, 128);
+        if (std::wstring label = model_label(std::size_t(i), longLabels); label != now) SetWindowTextW(g.models[i], label.c_str());
       }
-      int cols = full / (widest + px(36));
       cols = cols < 1 ? 1 : cols > n ? n : cols;
       g.model_r = {x, ly, x + full, ly + lh};
       int my = ly + lh + px(6);
@@ -797,40 +1052,28 @@ void layout() {
         place(g.models[i], x + i % cols * (full / cols), my + i / cols * row, full / cols - px(8), row);
       ly = my + (n + cols - 1) / cols * row + gap;
     }
-    RECT combo;
-    GetWindowRect(g.source, &combo);
-    int ch = combo.bottom - combo.top;
-    SIZE ss;
-    SelectObject(dc, g.caption);
-    GetTextExtentPoint32W(dc, L"Source language", lstrlenW(L"Source language"), &ss);
-    int field = x + ss.cx + px(12);
+    int labelW = text_width(dc, g.caption, L"Source language"), field = x + labelW + px(12);
     if (fix) {
-      SIZE ts;
-      GetTextExtentPoint32W(dc, L"Paste", 5, &ts);
-      g.paste_r = {x + full - ts.cx, ly, x + full, ly + ch};
-      g.video_r = {x, ly, x + ss.cx, ly + ch};
+      g.paste_r = small_button_left_of(dc, PASTE_LABEL, x + full, ly, ch);
+      g.video_r = {x, ly, x + labelW, ly + ch};
       place(g.video, field, ly, g.paste_r.left - px(12) - field, ch);
       ly += ch + gap;
-      GetTextExtentPoint32W(dc, L"to", 2, &ts);
-      int tw = px(74), eh = text_height(dc, g.body, L"0", tw);
-      g.part_r = {x, ly, x + ss.cx, ly + ch};
+      // At the minimum window size this row has no room to spare.
+      int tw = px(64), eh = text_height(dc, g.body, L"0", tw);
+      g.part_r = {x, ly, x + labelW, ly + ch};
       g.fromBox = {field, ly, field + tw, ly + ch};
-      g.until_r = {g.fromBox.right + px(10), ly, g.fromBox.right + px(10) + ts.cx, ly + ch};
-      g.toBox = {g.until_r.right + px(10), ly, g.until_r.right + px(10) + tw, ly + ch};
-      GetTextExtentPoint32W(dc, L"Start", 5, &ts);
-      g.start_r = {g.toBox.right + px(14), ly, g.toBox.right + px(14) + ts.cx, ly + ch};
+      g.until_r = {g.fromBox.right + px(8), ly, g.fromBox.right + px(8) + text_width(dc, g.caption, L"to"), ly + ch};
+      g.toBox = {g.until_r.right + px(8), ly, g.until_r.right + px(8) + tw, ly + ch};
+      g.start_r = {g.toBox.right + px(12), ly, g.toBox.right + px(12) + text_width(dc, g.caption, L"Start"), ly + ch};
       int sx = g.start_r.right + px(6);
       for (int i = 0; i < N_SHIFTS; i++) {
-        GetTextExtentPoint32W(dc, SHIFTS[i].label, lstrlenW(SHIFTS[i].label), &ts);
-        g.shift_r[i] = {sx, ly, sx + ts.cx, ly + ch};
-        sx += ts.cx + px(10);
+        g.shift_r[i] = small_button(dc, SHIFTS[i].label, sx, ly, ch);
+        sx = g.shift_r[i].right + px(6);
       }
-      std::wstring hint = fix_hint();
-      GetTextExtentPoint32W(dc, hint.c_str(), int(hint.size()), &ts);
       g.hint_r = {};
-      if (sx + px(4) + ts.cx <= x + full) g.hint_r = {sx + px(4), ly, x + full, ly + ch};
-      place(g.fromEdit, g.fromBox.left + px(6), ly + (ch - eh) / 2, tw - px(12), eh);
-      place(g.toEdit, g.toBox.left + px(6), ly + (ch - eh) / 2, tw - px(12), eh);
+      if (sx + px(6) + text_width(dc, g.caption, fix_hint()) <= x + full) g.hint_r = {sx + px(6), ly, x + full, ly + ch};
+      place(g.fromEdit, g.fromBox.left + px(5), ly + (ch - eh) / 2, tw - px(10), eh);
+      place(g.toEdit, g.toBox.left + px(5), ly + (ch - eh) / 2, tw - px(10), eh);
       ly += ch + gap;
       std::wstring note = fix_note();
       if (!note.empty()) {
@@ -838,38 +1081,54 @@ void layout() {
         ly = g.note_r.bottom + gap;
       }
     }
-    g.source_r = {x, ly, x + ss.cx, ly + ch};
+    g.source_r = {x, ly, x + labelW, ly + ch};
     place(g.source, field, ly, px(180), ch);
-    GetTextExtentPoint32W(dc, REDO_LABEL, lstrlenW(REDO_LABEL), &ss);
-    g.redo_r = {field + px(192), ly, field + px(192) + ss.cx, ly + ch};
-    GetTextExtentPoint32W(dc, REGEN_LABEL, lstrlenW(REGEN_LABEL), &ss);
-    g.regen_r = {field + px(192), ly, field + px(192) + ss.cx, ly + ch};
+    g.redo_r = small_button(dc, REDO_LABEL, field + px(192), ly, ch);
+    g.regen_r = small_button(dc, REGEN_LABEL, field + px(192), ly, ch);
     ly += ch + gap;
     bottom = ly - gap;
     if (sub) {
       g.opts_r = {x, ly, x + full, ly + lh};
-      int col = full / N_TARGETS, gy = ly + lh + px(6);
-      for (int i = 0; i < N_TARGETS; i++) place(g.radios[i], x + i * col, gy, col - px(8), row);
+      int col = full / N_TARGETS, gy = ly + lh + px(6), sum = 0, widest = 0, at = x, wide[N_TARGETS];
+      for (int i = 0; i < N_TARGETS; i++) {
+        sum += wide[i] = text_width(dc, g.body, TARGETS[i].label) + px(30);
+        widest = std::max(widest, wide[i]);
+      }
+      // Equal columns, or in a narrow window columns as wide as their text.
+      bool equal = widest <= col - px(8);
+      int space = std::max(0, (full - sum) / (N_TARGETS - 1));
+      for (int i = 0; i < N_TARGETS; i++) {
+        place(g.radios[i], at, gy, equal ? col - px(8) : wide[i], row);
+        at += equal ? col : wide[i] + space;
+      }
       bottom = gy + row;
     }
   }
+  const wchar_t* cmd = action_cmd(g.sel);
+  g.cmd_r = {x, bottom + px(8), x + full, bottom + px(8) + text_height(dc, g.mono, cmd, full)};
   for (HWND chk : g.checks) ShowWindow(chk, scan ? SW_SHOWNA : SW_HIDE);
   for (HWND r : g.radios) ShowWindow(r, sub ? SW_SHOWNA : SW_HIDE);
-  ShowWindow(g.source, tight ? SW_SHOWNA : SW_HIDE);
+  ShowWindow(g.source, sub || fix ? SW_SHOWNA : SW_HIDE);
   for (HWND h : {g.video, g.fromEdit, g.toEdit}) ShowWindow(h, fix ? SW_SHOWNA : SW_HIDE);
   for (std::size_t i = 0; i < g.models.size(); i++)
-    ShowWindow(g.models[i], tight && i < g.modelNames.size() ? SW_SHOWNA : SW_HIDE);
-  int ruleY = bottom + px(tight ? 20 : 28);
-  g.rule = {x, ruleY, g.right.right - px(16), ruleY + 1};
-  g.out = {x, ruleY + px(tight ? 16 : 22), g.right.right - px(16), g.right.bottom - px(16)};
+    ShowWindow(g.models[i], (sub || fix) && i < g.modelNames.size() ? SW_SHOWNA : SW_HIDE);
+  int ruleY = g.cmd_r.bottom + px(20);
+  g.rule = {x, ruleY, x + full, ruleY + 1};
+  g.out = {x, ruleY + px(16), x + full, g.right.bottom - px(16)};
   ReleaseDC(g.wnd, dc);
 
-  int in = px(tight ? 8 : 12);
+  int in = px(8);
   place(g.edit, g.out.left + in, g.out.top + in, g.out.right - g.out.left - 2 * in, g.out.bottom - g.out.top - 2 * in);
 }
 
 void refresh() {
   layout();
+  // A control that is switched off or hidden would keep the keyboard for itself.
+  HWND f = GetFocus();
+  if (f && f != g.wnd && IsChild(g.wnd, f) && !(IsWindowEnabled(f) && IsWindowVisible(f))) {
+    g.key = g.running >= 0 ? HIT_BUTTON : -1;
+    SetFocus(g.wnd);
+  }
   InvalidateRect(g.wnd, nullptr, FALSE);
 }
 
@@ -937,6 +1196,27 @@ void paste_fix() {
   refresh();
 }
 
+RECT hit_rect(int h) {
+  if (h >= HIT_PAGE && h < HIT_SHIFT) return g.pages_r[h - HIT_PAGE];
+  switch (h) {
+    case HIT_SETUP: return g.setupButton;
+    case -1: return g.items[g.sel];
+    case HIT_BUTTON: return g.button;
+    case HIT_ALL: return g.all_r;
+    case HIT_DEFAULT: return g.default_r;
+    case HIT_UPDATE: return g.upd_r;
+    case HIT_PASTE: return g.paste_r;
+    case HIT_REDO: return g.redo_r;
+    case HIT_WHISPER: return g.whisper_r;
+    case HIT_WHISPER_BUTTON: return g.whisperButton;
+    case HIT_REGEN: return g.regen_r;
+    case HIT_PREVIEW: return g.previewButton;
+  }
+  return h >= HIT_SHIFT ? g.shift_r[h - HIT_SHIFT] : g.items[h];
+}
+
+bool can_hit(int h);
+
 void fill(HDC dc, const RECT& r, COLORREF c) {
   SetDCBrushColor(dc, c);
   FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
@@ -954,6 +1234,85 @@ void text(HDC dc, HFONT f, COLORREF c, const wchar_t* s, int len, RECT r, UINT f
   DrawTextW(dc, s, len, &r, flags | DT_NOPREFIX);
 }
 
+// Every button that is not the main one of its page; `h` is its HIT_ number.
+void second_button(HDC dc, int h, const wchar_t* label) {
+  RECT r = hit_rect(h);
+  bool enabled = can_hit(h);
+  round_box(dc, r, px(8), !enabled ? C_DISABLED : g.hover == h ? C_SEL : C_ICONBOX, C_RULE);
+  text(dc, g.caption, enabled ? C_TEXT : C_DISABLED_TEXT, label, -1, r, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+}
+
+void main_button(HDC dc, const RECT& r, const Button& b, bool hot) {
+  COLORREF face = !b.enabled ? C_DISABLED : hot ? C_ACCENT_HOT : C_ACCENT, ink = b.enabled ? C_ON_ACCENT : C_DISABLED_TEXT;
+  round_box(dc, r, px(8), face, face);
+  int iw = b.icon ? px(24) : 0, x = (r.left + r.right - iw - text_width(dc, g.bold, b.label)) / 2;
+  if (b.icon) text(dc, g.icon, ink, &b.icon, 1, {x, r.top, x + px(16), r.bottom}, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+  text(dc, g.bold, ink, b.label, -1, {x + iw, r.top, r.right, r.bottom}, DT_SINGLELINE | DT_VCENTER);
+}
+
+void status_dot(HDC dc, int x, int middle, COLORREF c) {
+  int r = px(5);
+  round_box(dc, {x, middle - r, x + 2 * r, middle + r}, 2 * r, c, c);
+}
+
+void paint_card(HDC dc) {
+  const Card& card = shown_card();
+  round_box(dc, g.card_r, px(8), C_CARD, C_RULE);
+  RECT r = g.cardText_r;
+  int titleH = text_height(dc, g.bold, card.title.c_str(), r.right - r.left);
+  status_dot(dc, g.card_r.left + px(12), r.top + text_height(dc, g.bold, L"W", r.right - r.left) / 2, card.dot);
+  text(dc, g.bold, C_TEXT, card.title.c_str(), -1, r, DT_WORDBREAK);
+  r.top += titleH + px(2);
+  text(dc, g.caption, C_NOTE, card.detail.c_str(), -1, r, FIX_WRAP | DT_END_ELLIPSIS);
+  if (g.sel == SUB && sub_setup_state()) main_button(dc, g.setupButton, {SETUP_LABEL, ICON_DOWNLOAD, accepts_input()}, g.hover == HIT_SETUP);
+}
+
+void paint_parts(HDC dc) {
+  for (int i = 0; i < N_PARTS; i++) {
+    RECT r = g.parts_r[i];
+    PartStatus::State state = g.parts.empty() ? PartStatus::NotNeeded : g.parts[std::size_t(i)].state;
+    int nameH = text_height(dc, g.bold, L"W", r.right - r.left);
+    status_dot(dc, r.left, r.top + nameH / 2, state == PartStatus::Found ? C_GOOD : state == PartStatus::NotNeeded ? C_MUTED : C_WAIT);
+    r.left += px(18);
+    text(dc, g.bold, C_TEXT, widen(PART_LIST[i].name).c_str(), -1, {r.left, r.top, g.pages_r[i].left - px(8), r.top + nameH}, DT_SINGLELINE | DT_END_ELLIPSIS);
+    second_button(dc, HIT_PAGE + i, PAGE_LABEL);
+    r.top += nameH + px(1);
+    text(dc, g.caption, C_NOTE, part_text(i).c_str(), -1, r, DT_WORDBREAK);
+    if (i + 1 < N_PARTS) fill(dc, {g.parts_r[i].left, r.bottom + px(6), r.right, r.bottom + px(6) + 1}, C_BORDER);
+  }
+  bool problem = !g.partsProblem.empty() || (g.latestKnown && g.latest.offline);
+  text(dc, g.caption, problem ? C_WAIT : C_NOTE, parts_note().c_str(), -1, g.advice_r, DT_WORDBREAK);
+}
+
+void focus_ring(HDC dc, RECT r, int radius) {
+  SelectObject(dc, GetStockObject(NULL_BRUSH));
+  SetDCPenColor(dc, C_TEXT);
+  RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
+  SelectObject(dc, GetStockObject(DC_BRUSH));
+}
+
+// Check boxes and radio buttons draw their own ring, see draw_check.
+void paint_focus(HDC dc) {
+  HWND f = GetFocus();
+  if (!g.keys || !f) return;
+  RECT r;
+  if (f == g.wnd) {
+    r = hit_rect(g.key);
+    InflateRect(&r, px(2), px(2));
+  } else if (f == g.fromEdit || f == g.toEdit) {
+    r = f == g.fromEdit ? g.fromBox : g.toBox;
+  } else if (f == g.edit) {
+    r = g.out;
+  } else if (f == g.source || f == g.video) {
+    GetWindowRect(f, &r);
+    MapWindowPoints(nullptr, g.wnd, reinterpret_cast<POINT*>(&r), 2);
+    InflateRect(&r, px(2), px(2));
+  } else {
+    return;
+  }
+  focus_ring(dc, r, px(8));
+}
+
 void paint(HDC dc, const RECT& c) {
   fill(dc, c, C_BG);
   SetBkMode(dc, TRANSPARENT);
@@ -961,11 +1320,11 @@ void paint(HDC dc, const RECT& c) {
   SelectObject(dc, GetStockObject(DC_PEN));
 
   text(dc, g.title, C_TEXT, L"LocalReel", -1, {px(16), px(10), c.right - px(16), px(42)}, DT_SINGLELINE);
-  bool link = update_clickable();
-  COLORREF uc = !link ? C_MUTED : g.hover == HIT_UPDATE ? C_ACCENT_HOT : g.updState == UPD_AVAILABLE ? C_ACCENT : C_MUTED;
-  text(dc, g.caption, uc, g.updLabel.c_str(), -1, g.upd_r, DT_SINGLELINE | DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS);
+  text(dc, g.caption, g.updState == UPD_AVAILABLE ? C_ACCENT : C_NOTE, g.updNote.c_str(), -1, g.updNote_r,
+       DT_SINGLELINE | DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS);
+  if (!g.updLabel.empty()) second_button(dc, HIT_UPDATE, g.updLabel.c_str());
   std::wstring sub = L"Collection folder: " + g.root.wstring();
-  text(dc, g.caption, C_MUTED, sub.c_str(), -1, {px(16), px(44), c.right - px(16), px(64)}, DT_SINGLELINE | DT_END_ELLIPSIS);
+  text(dc, g.caption, C_NOTE, sub.c_str(), -1, {px(16), px(44), c.right - px(16), px(64)}, DT_SINGLELINE | DT_END_ELLIPSIS);
 
   round_box(dc, g.left, px(10), C_PANEL, C_BORDER);
   for (int i = 0; i < N_ACTIONS; i++) {
@@ -983,73 +1342,53 @@ void paint(HDC dc, const RECT& c) {
     tr.top += text_height(dc, g.bold, ACTIONS[i].title, tr.right - tr.left);
     text(dc, g.bold, C_TEXT, ACTIONS[i].title, -1, {tr.left, r.top + px(10), tr.right, tr.top}, DT_WORDBREAK);
     tr.top += px(2);
-    text(dc, g.caption, C_MUTED, ACTIONS[i].meta, -1, tr, DT_WORDBREAK);
+    text(dc, g.caption, C_NOTE, ACTIONS[i].meta, -1, tr, DT_WORDBREAK);
   }
 
   round_box(dc, g.right, px(10), C_PANEL, C_BORDER);
   const Action& a = ACTIONS[g.sel];
   text(dc, g.head, C_TEXT, a.title, -1, g.head_r, DT_WORDBREAK);
-  text(dc, g.caption, C_MUTED, action_desc(g.sel), -1, g.desc_r, g.sel == FIX ? FIX_WRAP | DT_END_ELLIPSIS : DT_WORDBREAK);
+  text(dc, g.caption, C_NOTE, a.desc, -1, g.desc_r, DT_WORDBREAK);
   text(dc, g.mono, C_CMD, action_cmd(g.sel), -1, g.cmd_r, DT_WORDBREAK);
+  auto label = [&](const wchar_t* s, const RECT& r) { text(dc, g.caption, C_NOTE, s, -1, r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS); };
   if (g.sel == SCAN) {
-    bool idle = g.running < 0;
-    text(dc, g.caption, C_MUTED, L"Disguise options (apply to new files)", -1, g.opts_r, DT_SINGLELINE | DT_END_ELLIPSIS);
-    text(dc, g.caption, !idle ? C_DISABLED_TEXT : g.hover == HIT_ALL ? C_ACCENT_HOT : C_ACCENT, L"Select all", -1, g.all_r,
-         DT_SINGLELINE);
-    text(dc, g.caption, !idle ? C_DISABLED_TEXT : g.hover == HIT_DEFAULT ? C_ACCENT_HOT : C_ACCENT, L"Default", -1,
-         g.default_r, DT_SINGLELINE);
+    second_button(dc, HIT_PREVIEW, PREVIEW_LABEL);
+    label(L"Disguise options (apply to new files)", g.opts_r);
+    second_button(dc, HIT_ALL, ALL_LABEL);
+    second_button(dc, HIT_DEFAULT, DEFAULT_LABEL);
   }
   if (g.sel == SUB || g.sel == FIX) {
-    if (!g.modelNames.empty()) {
-      std::wstring head = L"Whisper model (recommended for this PC: " + widen(sub_recommended_model(g.sub)) + L")";
-      text(dc, g.caption, C_MUTED, head.c_str(), -1, g.model_r, DT_SINGLELINE | DT_END_ELLIPSIS);
-    }
-    text(dc, g.caption, C_MUTED, L"Source language", -1, g.source_r, DT_SINGLELINE | DT_VCENTER);
+    paint_card(dc);
+    if (!g.modelNames.empty()) label((L"Whisper model (recommended for this PC: " + widen(sub_recommended_model(g.sub)) + L")").c_str(), g.model_r);
+    label(L"Source language", g.source_r);
   }
+  if (g.sel == COMPONENTS) paint_parts(dc);
   if (g.sel == SUB) {
-    bool ready = whisper_ready();
-    round_box(dc, g.whisperButton, px(8), !ready ? C_DISABLED : g.hover == HIT_WHISPER_BUTTON ? C_SEL : C_ICONBOX, C_RULE);
-    text(dc, g.caption, ready ? C_TEXT : C_DISABLED_TEXT, whisper_button_label(), -1, g.whisperButton, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-    text(dc, g.caption, !whisper_clickable() ? C_DISABLED_TEXT : g.hover == HIT_WHISPER ? C_ACCENT_HOT : C_ACCENT, g.whisperLabel.c_str(), -1,
-         g.whisper_r, DT_SINGLELINE | DT_END_ELLIPSIS);
-    text(dc, g.caption, !can_regen() ? C_DISABLED_TEXT : g.hover == HIT_REGEN ? C_ACCENT_HOT : C_ACCENT, REGEN_LABEL, -1, g.regen_r,
-         DT_SINGLELINE | DT_VCENTER);
-    text(dc, g.caption, C_MUTED,
-         sub_translate_note(g.subModel).empty() ? L"Translate to (a second pass per video)" : L"Translate to (English needs the model small or medium)",
-         -1, g.opts_r, DT_SINGLELINE | DT_END_ELLIPSIS);
+    second_button(dc, HIT_WHISPER_BUTTON, whisper_button_label());
+    if (!g.whisperLabel.empty()) {
+      text(dc, g.caption, C_ACCENT, g.whisperLabel.c_str(), -1, g.whisperNote_r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+      second_button(dc, HIT_WHISPER, DETAILS_LABEL);
+    }
+    second_button(dc, HIT_REGEN, REGEN_LABEL);
+    label(sub_translate_note(g.subModel).empty() ? L"Translate to (a second pass per video)" : L"Translate to (English needs the model small or medium)", g.opts_r);
   }
   if (g.sel == FIX) {
-    COLORREF pasteInk = !can_paste() ? C_DISABLED_TEXT : g.hover == HIT_PASTE ? C_ACCENT_HOT : C_ACCENT;
-    text(dc, g.caption, pasteInk, L"Paste", -1, g.paste_r, DT_SINGLELINE | DT_VCENTER);
-    text(dc, g.caption, !can_redo() ? C_DISABLED_TEXT : g.hover == HIT_REDO ? C_ACCENT_HOT : C_ACCENT, REDO_LABEL, -1, g.redo_r,
-         DT_SINGLELINE | DT_VCENTER);
-    text(dc, g.caption, C_MUTED, L"Start", -1, g.start_r, DT_SINGLELINE | DT_VCENTER);
-    bool shift = can_shift();
-    for (int i = 0; i < N_SHIFTS; i++)
-      text(dc, g.caption, !shift ? C_DISABLED_TEXT : g.hover == HIT_SHIFT + i ? C_ACCENT_HOT : C_ACCENT, SHIFTS[i].label, -1, g.shift_r[i],
-           DT_SINGLELINE | DT_VCENTER);
-    text(dc, g.caption, C_MUTED, L"Video", -1, g.video_r, DT_SINGLELINE | DT_VCENTER);
-    text(dc, g.caption, C_MUTED, L"Part", -1, g.part_r, DT_SINGLELINE | DT_VCENTER);
-    text(dc, g.caption, C_MUTED, L"to", -1, g.until_r, DT_SINGLELINE | DT_VCENTER);
-    text(dc, g.caption, C_MUTED, fix_hint().c_str(), -1, g.hint_r, DT_SINGLELINE | DT_VCENTER);
+    second_button(dc, HIT_PASTE, PASTE_LABEL);
+    second_button(dc, HIT_REDO, REDO_LABEL);
+    for (int i = 0; i < N_SHIFTS; i++) second_button(dc, HIT_SHIFT + i, SHIFTS[i].label);
+    label(L"Video", g.video_r);
+    label(L"Part", g.part_r);
+    label(L"to", g.until_r);
+    label(L"Start", g.start_r);
+    label(fix_hint().c_str(), g.hint_r);
     std::wstring note = fix_note();
     if (!note.empty())
-      text(dc, g.caption, g.cueAlert || !g.pasteNote.empty() ? C_TEXT : C_MUTED, note.c_str(), -1, g.note_r, FIX_WRAP | DT_END_ELLIPSIS);
+      text(dc, g.caption, g.cueAlert || !g.pasteNote.empty() ? C_TEXT : C_NOTE, note.c_str(), -1, g.note_r, FIX_WRAP | DT_END_ELLIPSIS);
     round_box(dc, g.fromBox, px(6), C_OUT, C_BORDER);
     round_box(dc, g.toBox, px(6), C_OUT, C_BORDER);
   }
 
-  Button b = button_state();
-  COLORREF face = !b.enabled ? C_DISABLED : g.hover == HIT_BUTTON ? C_ACCENT_HOT : C_ACCENT;
-  COLORREF ink = b.enabled ? C_ON_ACCENT : C_DISABLED_TEXT;
-  round_box(dc, g.button, px(8), face, face);
-  SIZE ls;
-  SelectObject(dc, g.bold);
-  GetTextExtentPoint32W(dc, b.label, lstrlenW(b.label), &ls);
-  int iw = b.icon ? px(24) : 0;
-  int x = (g.button.left + g.button.right - iw - ls.cx) / 2;
-  if (b.icon) text(dc, g.icon, ink, &b.icon, 1, {x, g.button.top, x + px(16), g.button.bottom}, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-  text(dc, g.bold, ink, b.label, -1, {x + iw, g.button.top, g.button.right, g.button.bottom}, DT_SINGLELINE | DT_VCENTER);
+  main_button(dc, g.button, button_state(), g.hover == HIT_BUTTON);
 
   SIZE ss;
   SelectObject(dc, g.bold);
@@ -1060,8 +1399,9 @@ void paint(HDC dc, const RECT& c) {
 
   round_box(dc, g.out, px(10), C_OUT, C_BORDER);
   if (!g.hasLog)
-    text(dc, g.body, C_MUTED, L"Pick an action and press Run; output appears here as it runs.", -1, g.out,
+    text(dc, g.body, C_NOTE, g.sel == COMPONENTS ? L"Messages appear here." : L"Pick an action and press Run; output appears here as it runs.", -1, g.out,
          DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+  paint_focus(dc);
 }
 
 LRESULT draw_check(const NMCUSTOMDRAW* cd) {
@@ -1098,26 +1438,191 @@ LRESULT draw_check(const NMCUSTOMDRAW* cd) {
   GetWindowTextW(h, label, 128);
   text(dc, g.body, enabled ? C_TEXT : C_DISABLED_TEXT, label, -1, {box.right + px(8), cd->rc.top, cd->rc.right, cd->rc.bottom},
        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  if (g.keys && GetFocus() == h) focus_ring(dc, cd->rc, px(6));
   return CDRF_SKIPDEFAULT;
 }
 
-int hit(POINT p) {
-  if (PtInRect(&g.button, p)) return button_state().enabled ? HIT_BUTTON : -1;
-  if (update_clickable() && PtInRect(&g.upd_r, p)) return HIT_UPDATE;
-  if (g.sel == SUB && whisper_ready() && PtInRect(&g.whisperButton, p)) return HIT_WHISPER_BUTTON;
-  if (g.sel == SUB && whisper_clickable() && PtInRect(&g.whisper_r, p)) return HIT_WHISPER;
-  if (g.running >= 0 || g.updState == UPD_INSTALLING) return -1;
-  if (g.sel == SCAN && PtInRect(&g.all_r, p)) return HIT_ALL;
-  if (g.sel == SCAN && PtInRect(&g.default_r, p)) return HIT_DEFAULT;
-  if (g.sel == SUB && can_regen() && PtInRect(&g.regen_r, p)) return HIT_REGEN;
-  if (g.sel == FIX && can_paste() && PtInRect(&g.paste_r, p)) return HIT_PASTE;
-  if (g.sel == FIX && can_redo() && PtInRect(&g.redo_r, p)) return HIT_REDO;
-  if (g.sel == FIX && can_shift())
-    for (int i = 0; i < N_SHIFTS; i++)
-      if (PtInRect(&g.shift_r[i], p)) return HIT_SHIFT + i;
+// Whether a part of the window that is not a control of Windows can be used now, with the mouse or with Enter.
+bool can_hit(int h) {
+  if (h >= HIT_PAGE && h < HIT_SHIFT) return g.sel == COMPONENTS;
+  switch (h) {
+    case HIT_SETUP: return g.sel == SUB && accepts_input() && sub_setup_state();
+    case HIT_BUTTON: return button_state().enabled;
+    case HIT_UPDATE: return update_clickable();
+    case HIT_WHISPER_BUTTON: return g.sel == SUB && whisper_ready();
+    case HIT_WHISPER: return g.sel == SUB && whisper_clickable();
+    case HIT_PREVIEW:
+    case HIT_ALL:
+    case HIT_DEFAULT: return g.sel == SCAN && accepts_input();
+    case HIT_REGEN: return g.sel == SUB && can_regen();
+    case HIT_PASTE: return g.sel == FIX && can_paste();
+    case HIT_REDO: return g.sel == FIX && can_redo();
+  }
+  return h >= HIT_SHIFT ? g.sel == FIX && can_shift() : accepts_input();
+}
+
+std::wstring busy_reason() {
+  if (g.updState == UPD_INSTALLING) return L"LocalReel is being updated. It restarts by itself.";
+  if (g.stopping) return L"The current job is being stopped.";
+  if (g.running >= 0) return L"A job is running. Wait for it, or press Stop.";
+  return {};
+}
+
+// Why a button or a choice of this page cannot be used now; empty when it can.
+std::wstring off_reason(int h) {
+  if (can_hit(h)) return {};
+  std::wstring busy = busy_reason();
+  if (!busy.empty()) return busy;
+  if (h == HIT_BUTTON && g.sel == COMPONENTS) return g.latestChecking ? L"GitHub is being asked." : L"The installed versions are still being read.";
+  if (h == HIT_WHISPER_BUTTON || h == HIT_WHISPER) return L"The Whisper version is being checked.";
+  if (!g.subChecked) return L"This PC is still being checked.";
+  if (h == HIT_REGEN) return L"The Whisper version is being checked.";
+  if (h == HIT_BUTTON && g.sel == SUB) return sub_setup_state() ? g.card.title + L". Press Setup first." : g.card.detail;
+  if (h == HIT_BUTTON && g.sel == FIX) return widen(g.fixProblem);
+  if (h == HIT_REDO) return fix_video() ? widen(sub_problem(g.sub, g.subModel, {})) : L"Choose a video first.";
+  long long from = 0, to = 0;
+  if (h >= HIT_SHIFT) return fix_range(from, to) ? L"The part already starts at 00:00." : L"Type a valid start and end first.";
+  return {};
+}
+
+// One stop of the Tab key: a control of Windows, or a HIT_ number (-1 is the list of actions).
+struct TabStop {
+  int hit = -1;
+  HWND control = nullptr;
+};
+
+// Every stop of the page that is shown, in the order of the eye, whether it can be used now or not.
+std::vector<TabStop> tab_stops() {
+  std::vector<TabStop> out(1);
+  auto controls = [&](auto&& list) {
+    for (HWND h : list) out.push_back({-1, h});
+  };
+  auto control = [&](HWND h) { out.push_back({-1, h}); };
+  if (g.sel == SCAN) out.push_back({HIT_PREVIEW});
+  if (g.sel == SUB) out.push_back({HIT_WHISPER_BUTTON});
+  out.push_back({HIT_BUTTON});
+  if (g.sel == SUB) out.push_back({HIT_SETUP});
+  if (g.sel == COMPONENTS)
+    for (int i = 0; i < N_PARTS; i++) out.push_back({HIT_PAGE + i});
+  if (g.sel == SCAN) {
+    out.push_back({HIT_ALL});
+    out.push_back({HIT_DEFAULT});
+    controls(g.checks);
+  }
+  if (g.sel == SUB) out.push_back({HIT_WHISPER});
+  if (g.sel == SUB || g.sel == FIX) controls(g.models);
+  if (g.sel == FIX) {
+    control(g.video);
+    out.push_back({HIT_PASTE});
+    control(g.fromEdit);
+    control(g.toEdit);
+    for (int i = 0; i < N_SHIFTS; i++) out.push_back({HIT_SHIFT + i});
+  }
+  if (g.sel == SUB || g.sel == FIX) {
+    control(g.source);
+    out.push_back({g.sel == SUB ? HIT_REGEN : HIT_REDO});
+  }
+  if (g.sel == SUB) controls(g.radios);
+  control(g.edit);
+  out.push_back({HIT_UPDATE});
+  return out;
+}
+
+// What the mouse is on when it cannot be used. Windows sends the mouse over a control that is switched off to this window.
+std::wstring off_under(POINT p, RECT& r) {
   for (int i = 0; i < N_ACTIONS; i++)
-    if (PtInRect(&g.items[i], p)) return i;
+    if (r = g.items[i]; PtInRect(&r, p)) return off_reason(i);
+  for (const TabStop& stop : tab_stops()) {
+    if (stop.control) {
+      if (!IsWindowVisible(stop.control) || IsWindowEnabled(stop.control)) continue;
+      GetWindowRect(stop.control, &r);
+      MapWindowPoints(nullptr, g.wnd, reinterpret_cast<POINT*>(&r), 2);
+      if (PtInRect(&r, p)) return busy_reason();
+    } else if (stop.hit >= 0) {
+      if (r = hit_rect(stop.hit); PtInRect(&r, p)) return off_reason(stop.hit);
+    }
+  }
+  return {};
+}
+
+// One tool tip for the whole window. It gets the text and the place of what the mouse is on.
+void set_tip(POINT p) {
+  RECT r{};
+  std::wstring why = off_under(p, r);
+  if (why.empty()) r = {};
+  if (why == g.tipText && EqualRect(&r, &g.tip_r)) return;
+  g.tipText = why;
+  g.tip_r = r;
+  TOOLINFOW t{};
+  t.cbSize = sizeof t;
+  t.hwnd = g.wnd;
+  t.rect = r;
+  t.lpszText = g.tipText.data();
+  SendMessageW(g.tip, TTM_POP, 0, 0);
+  SendMessageW(g.tip, TTM_NEWTOOLRECTW, 0, LPARAM(&t));
+  SendMessageW(g.tip, TTM_UPDATETIPTEXTW, 0, LPARAM(&t));
+}
+
+int hit(POINT p) {
+  for (int h = 0; h < HIT_SHIFT + N_SHIFTS; h++)
+    if (RECT r = hit_rect(h); PtInRect(&r, p) && can_hit(h)) return h;
   return -1;
+}
+
+// The next one that can be used, going round; `now` itself when there is no other.
+std::size_t next_stop(std::size_t count, std::size_t now, bool back, const std::function<bool(std::size_t)>& usable) {
+  for (std::size_t n = 1; n < count; n++) {
+    std::size_t i = (now + (back ? count - n : n)) % count;
+    if (usable(i)) return i;
+  }
+  return now;
+}
+
+// Of a group of radio buttons only the chosen one is a stop; the arrow keys choose another one.
+bool can_stop(const TabStop& s) {
+  if (!s.control) return s.hit < 0 || can_hit(s.hit);
+  return IsWindowEnabled(s.control) && IsWindowVisible(s.control) &&
+         (!is_radio(s.control) || SendMessageW(s.control, BM_GETCHECK, 0, 0) == BST_CHECKED);
+}
+
+void show_focus(bool keys) {
+  g.keys = keys;
+  InvalidateRect(g.wnd, nullptr, FALSE);
+  if (HWND f = GetFocus(); f && f != g.wnd) InvalidateRect(f, nullptr, FALSE);
+}
+
+void move_focus(bool back) {
+  for (HWND list : {g.source, g.video})
+    if (SendMessageW(list, CB_GETDROPPEDSTATE, 0, 0)) SendMessageW(list, CB_SHOWDROPDOWN, FALSE, 0);
+  std::vector<TabStop> stops = tab_stops();
+  HWND f = GetFocus();
+  std::size_t now = 0;
+  for (std::size_t i = 0; i < stops.size(); i++)
+    if (f == g.wnd ? !stops[i].control && stops[i].hit == g.key : stops[i].control == f) now = i;
+  const TabStop& next = stops[next_stop(stops.size(), now, back, [&](std::size_t i) { return can_stop(stops[i]); })];
+  if (f && f != g.wnd) InvalidateRect(f, nullptr, FALSE);
+  // Set before the focus, because a radio button reports a click when it gets the focus.
+  g.keys = true;
+  g.key = next.hit;
+  SetFocus(next.control ? next.control : g.wnd);
+  show_focus(true);
+}
+
+// The arrow keys inside a group of radio buttons.
+bool choose_radio(HWND now, bool back) {
+  std::vector<HWND> group;
+  if (radio_index(now) >= 0) group.assign(std::begin(g.radios), std::end(g.radios));
+  else if (model_index(now) >= 0) group = g.models;
+  auto at = std::find(group.begin(), group.end(), now);
+  if (at == group.end()) return false;
+  HWND next = group[next_stop(group.size(), std::size_t(at - group.begin()), back,
+                              [&](std::size_t i) { return IsWindowEnabled(group[i]) && IsWindowVisible(group[i]); })];
+  if (next == now) return true;
+  g.keys = true;
+  SetFocus(next);
+  SendMessageW(next, BM_CLICK, 0, 0);
+  show_focus(true);
+  return true;
 }
 
 void set_hover(int h) {
@@ -1157,7 +1662,8 @@ void read_task(HANDLE out) {
     } else if (ended) {
       break;
     } else if (WaitForSingleObject(g.child, 50) == WAIT_OBJECT_0) {
-      empty_job();
+      // The browser that a scan opened also belongs to its job, and only the tasks wait for every program.
+      if (g.task != TASK_NONE) empty_job();
       ended = true;
     }
   }
@@ -1179,7 +1685,7 @@ bool start_child() {
   std::wstring cmd = L"\"" + exe + L"\"";
   for (const std::string& a : g.jobArgs) cmd += L" " + widen(a);
   HANDLE log = nullptr, out = nullptr;
-  if (g.task != TASK_NONE) {
+  if (g.capture) {
     if (!CreatePipe(&out, &log, nullptr, 0)) return false;
     SetHandleInformation(log, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
   } else if (!DuplicateHandle(GetCurrentProcess(), reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stdout))), GetCurrentProcess(),
@@ -1256,10 +1762,13 @@ void start_job(std::vector<std::string> args, Task task = TASK_NONE) {
   show_log();
   g.jobArgs = std::move(args);
   g.task = task;
+  g.capture = g.sel != SERVE;
   g.taskOut.clear();
   g.scan = {};
   bool started = false;
   if (g.sel != SERVE) {
+    // finish() loads the list again.
+    if (renames_files(g.jobArgs)) stop_walk();
     started = start_child();
   } else if (HANDLE t = CreateThread(nullptr, 0, serve_job, nullptr, 0, nullptr)) {
     CloseHandle(t);
@@ -1464,7 +1973,7 @@ void regen_done(int rc, bool stopped) {
   std::size_t at = out.find(std::string(DONE) + "Subtitles made again: ");
   if (rc == 3 && !stopped) {
     report(L"Something changed since the scan",
-           widen(error_line(out)) + L"\n\nThe regeneration was cancelled before it changed any file. Press Regenerate... to scan again.",
+           widen(error_line(out)) + L"\n\nThe regeneration was cancelled before it changed any file. Press Regenerate to scan again.",
            TD_WARNING_ICON);
   } else if (at != std::string::npos) {
     std::size_t from = at + DONE.size();
@@ -1485,13 +1994,23 @@ void recover_done(int rc, bool stopped) {
   if (stopped) {
     report(L"The recovery was stopped", L"LocalReel waited until the program had ended.", TD_INFORMATION_ICON);
   } else if (rc == 0) {
-    ask(L"The interrupted changes are settled", L"No regeneration was started. Press Regenerate... to scan again.", TD_INFORMATION_ICON,
+    ask(L"The interrupted changes are settled", L"No regeneration was started. Press Regenerate to scan again.", TD_INFORMATION_ICON,
         {{IDCANCEL, L"Close"}}, IDCANCEL);
   } else {
     ask(L"The recovery is not complete",
         widen(error_line(g.taskOut)) + L"\n\nThe warnings in the log name each video. Until then nothing can be made again.",
         TD_WARNING_ICON, {{IDCANCEL, L"Close"}}, IDCANCEL);
   }
+}
+
+// The log of a scan can be long and the browser opens on top of it, so this message also gets a dialog.
+void show_unknown_names(int rc) {
+  std::size_t at = g.taskOut.find(UNKNOWN_NAMES);
+  if (at == std::string::npos) return;
+  std::string text = g.taskOut.substr(at + std::strlen(UNKNOWN_NAMES));
+  if (rc == 0) text = text.substr(0, text.find_first_of("\r\n"));
+  ask(rc == 0 ? L"Some original names are unknown" : L"The original names are missing, so nothing was changed", widen(text), TD_WARNING_ICON,
+      {{IDCANCEL, L"Close"}}, IDCANCEL);
 }
 
 void redo_video() {
@@ -1506,6 +2025,15 @@ void redo_video() {
   refresh();
 }
 
+void press_setup() {
+  std::wstring msg = L"Auto Subtitles setup will download:\n\n" + widen(sub_setup_summary(g.sub, g.subModel)) + L"\n\nInto: " +
+                     (g.root / WHISPER_DIR).wstring() +
+                     L"\n\nOnly the official files are used, each checked by size and SHA-256. Continue?";
+  if (MessageBoxW(g.wnd, msg.c_str(), L"LocalReel", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+  start_job(sub_args());
+  refresh();
+}
+
 void press() {
   if (g.running >= 0 && !g.stopping) {
     g.stopping = true;
@@ -1517,13 +2045,8 @@ void press() {
       TerminateJobObject(g.childJob, 1);
     }
   } else if (g.running < 0) {
-    if (g.sel == SUB && sub_setup_state()) {
-      std::wstring msg = L"Auto Subtitles setup will download:\n\n" + widen(sub_setup_summary(g.sub, g.subModel)) + L"\n\nInto: " +
-                         (g.root / WHISPER_DIR).wstring() +
-                         L"\n\nOnly the official files are used, each checked by size and SHA-256. Continue?";
-      if (MessageBoxW(g.wnd, msg.c_str(), L"LocalReel", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
-    }
-    if (g.sel == SCAN) start_job({"scan", "--disguise", disguise_list(checked_options())});
+    if (g.sel == COMPONENTS) start_latest_check();
+    else if (g.sel == SCAN) start_job({"scan", "--disguise", disguise_list(checked_options())});
     else if (g.sel == SUB) start_job(sub_args());
     else if (g.sel == FIX) start_job(fix_args());
     else start_job({ACTIONS[g.sel].arg});
@@ -1559,10 +2082,14 @@ void finish(int rc) {
     return;
   }
   if (task != TASK_NONE) refresh();
+  if (!served && task == TASK_NONE && !stopped) {
+    refresh();
+    show_unknown_names(rc);
+  }
   if (task == TASK_SCAN && !stopped) scan_done(rc);
   if (task == TASK_REGEN) regen_done(rc, stopped);
   if (task == TASK_RECOVER) recover_done(rc, stopped);
-  if (!served && (task != TASK_SCAN || stopped) && g.running < 0) start_sub_check();
+  if (!served && (task != TASK_SCAN || stopped) && g.running < 0 && !only_lists_names(g.jobArgs)) start_sub_check();
   refresh();
 }
 
@@ -1578,16 +2105,33 @@ void videos_loaded(std::unique_ptr<VideoLoad> d) {
     return;
   }
   g.loading = false;
-  g.loadedAt = GetTickCount64();
+  if (!d->stopped) g.loadedAt = GetTickCount64();
   if (d->full) {
     g.subChecked = true;
     g.sub = std::move(d->sub);
-    fill_models();
+    if (d->statusError.empty()) fill_models();
+    else g.subProblem = d->statusError;
   }
   // A running job replaces subtitle files, so a video can be missing for a moment; finish() loads the list again.
-  if (g.running < 0 || g.running == SERVE || g.videos.empty()) fill_videos(*d);
+  if (!d->stopped && (g.running < 0 || g.running == SERVE || g.videos.empty())) fill_videos(*d);
   load_cues();
   update_sub();
+  refresh_parts();
+  refresh();
+}
+
+void parts_loaded(std::unique_ptr<PartsLoad> d) {
+  g.partsLoading = false;
+  g.parts = std::move(d->parts);
+  g.partsProblem = std::move(d->problem);
+  refresh_parts();
+  refresh();
+}
+
+void latest_loaded(std::unique_ptr<LatestLoad> d) {
+  g.latestChecking = false;
+  g.latestKnown = true;
+  g.latest = std::move(d->latest);
   refresh();
 }
 
@@ -1621,7 +2165,12 @@ void append_log() {
 
 DWORD WINAPI update_check_job(LPVOID p) {
   bool manual = p != nullptr;
-  g.updNextResult = update_check(manual ? 15 : 5, g.updNext, g.updNextDetail);
+  try {
+    g.updNextResult = update_check(manual ? 15 : 5, g.updNext, g.updNextDetail);
+  } catch (const std::exception& e) {
+    g.updNextResult = UpdateCheck::Failed;
+    g.updNextDetail = e.what();
+  }
   g.updNextSkipped.clear();
   if (g.updNextResult == UpdateCheck::Newer && !manual) {
     try {
@@ -1702,7 +2251,7 @@ void set_whisper(WhisperUpdate u) {
   g.whisper = std::move(u);
   g.whisperLabel = g.whisper.result != WhisperCheck::Newer
                        ? std::wstring()
-                       : L"Whisper " + widen(g.whisper.latest) + L" is available, loaded library is " + widen(g.whisper.local.text) + L" · Details";
+                       : L"Whisper " + widen(g.whisper.latest) + L" is available, you have " + widen(g.whisper.local.text);
 }
 
 void whisper_checked(std::unique_ptr<WhisperLoad> d) {
@@ -1759,9 +2308,78 @@ void show_whisper() {
 }
 
 DWORD WINAPI update_job(LPVOID) {
-  bool ok = update_install(g.root, g.upd);
+  bool ok = false;
+  try {
+    ok = update_install(g.root, g.upd);
+  } catch (const std::exception& e) {
+    std::printf("[ERROR] %s\n", e.what());
+  }
   PostMessageW(g.wnd, WM_APP_UPDDONE, WPARAM(ok), 0);
   return 0;
+}
+
+void start_update();
+void activate(int h) {
+  if (h >= HIT_PAGE && h < HIT_SHIFT) {
+    os::open_target(PART_LIST[h - HIT_PAGE].page);
+  } else if (h == HIT_SETUP) {
+    press_setup();
+  } else if (h == HIT_BUTTON) {
+    press();
+  } else if (h == HIT_UPDATE) {
+    if (g.updState == UPD_AVAILABLE) {
+      start_update();
+    } else {
+      start_update_check(true);
+      start_whisper_check(false);
+    }
+  } else if (h == HIT_WHISPER) {
+    show_whisper();
+  } else if (h == HIT_WHISPER_BUTTON) {
+    if (g.whisper.result == WhisperCheck::Newer) os::open_target(WHISPER_RELEASES_URL);
+    else start_whisper_check(false);
+  } else if (h == HIT_PREVIEW) {
+    start_job({"scan", "--dry-run", "--disguise", disguise_list(checked_options())});
+    refresh();
+  } else if (h == HIT_ALL || h == HIT_DEFAULT) {
+    set_options(h == HIT_ALL ? D_ALL : D_DEFAULT);
+    refresh();
+  } else if (h == HIT_PASTE) {
+    paste_fix();
+  } else if (h == HIT_REDO) {
+    redo_video();
+  } else if (h == HIT_REGEN) {
+    start_scan("outdated");
+    refresh();
+  } else if (h >= HIT_SHIFT) {
+    shift_start(SHIFTS[h - HIT_SHIFT].ms);
+  } else if (h >= 0) {
+    g.sel = h;
+    refresh_parts();
+    refresh_videos();
+    refresh_cues();
+    refresh();
+  }
+}
+
+// True when the key is used up here. Every other key goes to the control that has the focus.
+bool on_key(const MSG& m) {
+  if (m.message == WM_LBUTTONDOWN) {
+    g.key = -1;
+    if (g.keys) show_focus(false);
+  }
+  if (m.message != WM_KEYDOWN || (m.hwnd != g.wnd && !IsChild(g.wnd, m.hwnd))) return false;
+  if (m.wParam == VK_TAB && GetKeyState(VK_CONTROL) >= 0) {
+    move_focus(GetKeyState(VK_SHIFT) < 0);
+    return true;
+  }
+  if (m.wParam == VK_UP || m.wParam == VK_LEFT || m.wParam == VK_DOWN || m.wParam == VK_RIGHT)
+    return choose_radio(m.hwnd, m.wParam == VK_UP || m.wParam == VK_LEFT);
+  if (m.wParam == VK_RETURN && (check_index(m.hwnd) >= 0 || is_radio(m.hwnd))) {
+    if (!(m.lParam & KEY_REPEATED)) SendMessageW(m.hwnd, BM_CLICK, 0, 0);
+    return true;
+  }
+  return false;
 }
 
 void start_update() {
@@ -1891,6 +2509,17 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(*e, EM_SETLIMITTEXT, 9, 0);
         SendMessageW(*e, EM_SETCUEBANNER, FALSE, LPARAM(L"MM:SS"));
       }
+      g.tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT, CW_USEDEFAULT,
+                              CW_USEDEFAULT, CW_USEDEFAULT, hwnd, nullptr, nullptr, nullptr);
+      SetWindowTheme(g.tip, L"DarkMode_Explorer", nullptr);
+      {
+        TOOLINFOW t{};
+        t.cbSize = sizeof t;
+        t.uFlags = TTF_SUBCLASS;
+        t.hwnd = hwnd;
+        t.lpszText = g.tipText.data();
+        SendMessageW(g.tip, TTM_ADDTOOLW, 0, LPARAM(&t));
+      }
       set_options(saved_options());
       make_fonts();
       start_sub_check();
@@ -1903,7 +2532,19 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (LOWORD(wp) != WA_INACTIVE) {
         refresh_videos();
         refresh_cues();
+        // Windows gives the focus to the window itself.
+        if (g.keys && g.lastFocus && !HIWORD(wp) && IsWindowEnabled(g.lastFocus) && IsWindowVisible(g.lastFocus)) {
+          SetFocus(g.lastFocus);
+          return 0;
+        }
+      } else {
+        HWND f = GetFocus();
+        g.lastFocus = f && IsChild(hwnd, f) ? f : nullptr;
       }
+      break;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+      if (g.keys) InvalidateRect(hwnd, nullptr, FALSE);
       break;
     case WM_SIZE:
       refresh();
@@ -1961,7 +2602,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND:
       if (HIWORD(wp) == BN_CLICKED && check_index(reinterpret_cast<HWND>(lp)) >= 0) {
         update_scan_cmd();
-        SetFocus(hwnd);
+        if (!g.keys) SetFocus(hwnd);
         refresh();
         return 0;
       }
@@ -1969,7 +2610,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int model = model_index(reinterpret_cast<HWND>(lp));
         if (model >= 0) g.subModel = g.modelNames[std::size_t(model)];
         update_sub();
-        SetFocus(hwnd);
+        if (!g.keys) SetFocus(hwnd);
         refresh();
         return 0;
       }
@@ -1986,7 +2627,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if ((reinterpret_cast<HWND>(lp) == g.source || reinterpret_cast<HWND>(lp) == g.video) &&
           (HIWORD(wp) == CBN_SELCHANGE || HIWORD(wp) == CBN_CLOSEUP)) {
         bool closed = HIWORD(wp) == CBN_CLOSEUP;
-        if (closed) SetFocus(hwnd);
+        if (closed && !g.keys) SetFocus(hwnd);
         // Arrow keys in the open list also send CBN_SELCHANGE; the choice is final only once the list is closed.
         if ((closed || !SendMessageW(g.video, CB_GETDROPPEDSTATE, 0, 0)) && clear_stale_range()) load_cues();
         // Posted, because CBN_SELCHANGE can follow CBN_CLOSEUP and must still see the old list.
@@ -2002,6 +2643,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g.tracking = TrackMouseEvent(&t) != FALSE;
       }
       set_hover(hit({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}));
+      set_tip({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
       return 0;
     case WM_MOUSELEAVE:
       g.tracking = false;
@@ -2016,49 +2658,20 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       break;
     case WM_LBUTTONDOWN: {
       SetFocus(hwnd);
-      int h = hit({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
-      if (h == HIT_BUTTON) {
-        press();
-      } else if (h == HIT_UPDATE) {
-        if (g.updState == UPD_AVAILABLE) {
-          start_update();
-        } else {
-          start_update_check(true);
-          start_whisper_check(false);
-        }
-      } else if (h == HIT_WHISPER) {
-        show_whisper();
-      } else if (h == HIT_WHISPER_BUTTON) {
-        if (g.whisper.result == WhisperCheck::Newer) os::open_target(WHISPER_RELEASES_URL);
-        else start_whisper_check(false);
-      } else if (h == HIT_ALL || h == HIT_DEFAULT) {
-        set_options(h == HIT_ALL ? D_ALL : D_DEFAULT);
-        refresh();
-      } else if (h == HIT_PASTE) {
-        paste_fix();
-      } else if (h == HIT_REDO) {
-        redo_video();
-      } else if (h == HIT_REGEN) {
-        start_scan("outdated");
-        refresh();
-      } else if (h >= HIT_SHIFT) {
-        shift_start(SHIFTS[h - HIT_SHIFT].ms);
-      } else if (h >= 0) {
-        g.sel = h;
-        refresh_videos();
-        refresh_cues();
-        refresh();
-      }
+      activate(hit({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}));
       return 0;
     }
     case WM_KEYDOWN:
       if ((wp == VK_UP || wp == VK_DOWN) && g.running < 0 && g.updState != UPD_INSTALLING) {
         g.sel = (g.sel + (wp == VK_DOWN ? 1 : N_ACTIONS - 1)) % N_ACTIONS;
+        g.key = -1;
+        refresh_parts();
         refresh_videos();
         refresh_cues();
         refresh();
-      } else if ((wp == VK_RETURN || wp == VK_SPACE) && button_state().enabled) {
-        press();
+      } else if ((wp == VK_RETURN || wp == VK_SPACE) && !(lp & KEY_REPEATED)) {
+        // On the list of actions Enter presses the main button.
+        if (int h = g.key >= 0 ? g.key : can_hit(HIT_SETUP) ? HIT_SETUP : HIT_BUTTON; can_hit(h)) activate(h);
       }
       return 0;
     case WM_APP_LOG:
@@ -2075,6 +2688,12 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     case WM_APP_WHISPER:
       whisper_checked(std::unique_ptr<WhisperLoad>(reinterpret_cast<WhisperLoad*>(lp)));
+      return 0;
+    case WM_APP_PARTS:
+      parts_loaded(std::unique_ptr<PartsLoad>(reinterpret_cast<PartsLoad*>(lp)));
+      return 0;
+    case WM_APP_LATEST:
+      latest_loaded(std::unique_ptr<LatestLoad>(reinterpret_cast<LatestLoad*>(lp)));
       return 0;
     case WM_APP_SUBCHECK:
       videos_loaded(std::unique_ptr<VideoLoad>(reinterpret_cast<VideoLoad*>(lp)));
@@ -2182,6 +2801,7 @@ int gui_main(const fs::path& root) {
   ShowWindow(g.wnd, SW_SHOWDEFAULT);
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    if (on_key(msg)) continue;
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }

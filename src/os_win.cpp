@@ -11,8 +11,11 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
+#include <fcntl.h>
 #include <io.h>
+#include <mutex>
 #include <share.h>
 
 #include "core.hpp"
@@ -256,7 +259,26 @@ bool xlsx_extract(const fs::path& dir) {
   return run({u8s(fs::path(sys) / L"tar.exe"), "-xf", "book.xlsx"}, Capture::None, dir).code == 0;
 }
 
-RunResult run(const std::vector<std::string>& argv, Capture cap, const fs::path& cwd) {
+namespace {
+// A program that hangs in a driver may not even end when Windows is told to end it, so nothing here waits without a limit.
+bool read_until(HANDLE process, HANDLE rd, unsigned timeoutMs, std::string& out) {
+  ULONGLONG end = GetTickCount64() + timeoutMs;
+  for (;;) {
+    bool ended = WaitForSingleObject(process, 20) == WAIT_OBJECT_0;
+    char buf[8192];
+    DWORD n = 0;
+    while (rd && PeekNamedPipe(rd, nullptr, 0, nullptr, &n, nullptr) && n && ReadFile(rd, buf, sizeof buf, &n, nullptr)) out.append(buf, n);
+    if (ended) return true;
+    if (GetTickCount64() < end) continue;
+    TerminateProcess(process, 1);
+    WaitForSingleObject(process, 1000);
+    return false;
+  }
+}
+}
+
+RunResult run(const std::vector<std::string>& argv, Capture cap, const fs::path& cwd, unsigned timeoutMs,
+              const std::function<void(std::string_view)>& live) {
   RunResult res;
   std::wstring cmd;
   for (std::size_t i = 0; i < argv.size(); i++) {
@@ -266,6 +288,10 @@ RunResult run(const std::vector<std::string>& argv, Capture cap, const fs::path&
   SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
   HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
   HANDLE rd = nullptr, wr = nullptr;
+  // A program inherits every handle that is inheritable when it starts. Without this it could also get the pipe of a program that
+  // another thread starts, and that pipe would then not end before both programs have ended.
+  static std::mutex starting;
+  std::unique_lock<std::mutex> lock(starting);
   if (cap != Capture::None) {
     if (!CreatePipe(&rd, &wr, &sa, 0)) {
       CloseHandle(nul);
@@ -287,20 +313,28 @@ RunResult run(const std::vector<std::string>& argv, Capture cap, const fs::path&
                            dir.empty() ? nullptr : dir.c_str(), &si, &pi);
   if (wr) CloseHandle(wr);
   CloseHandle(nul);
+  lock.unlock();
   if (!ok) {
     if (rd) CloseHandle(rd);
     return res;
   }
-  if (rd) {
-    char buf[8192];
-    DWORD got;
-    while (ReadFile(rd, buf, sizeof buf, &got, nullptr) && got > 0) res.out.append(buf, got);
-    CloseHandle(rd);
+  if (timeoutMs) {
+    res.timedOut = !read_until(pi.hProcess, rd, timeoutMs, res.out);
+  } else {
+    if (rd) {
+      char buf[8192];
+      DWORD got;
+      while (ReadFile(rd, buf, sizeof buf, &got, nullptr) && got > 0) {
+        res.out.append(buf, got);
+        if (live) live({buf, got});
+      }
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
   }
-  WaitForSingleObject(pi.hProcess, INFINITE);
+  if (rd) CloseHandle(rd);
   DWORD code = 1;
   GetExitCodeProcess(pi.hProcess, &code);
-  res.code = int(code);
+  if (!res.timedOut) res.code = int(code);
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);
   return res;
@@ -312,7 +346,68 @@ void open_target(const std::string& target) {
 }
 
 std::FILE* open_read(const fs::path& p) {
-  return _wfsopen(p.c_str(), L"rb", _SH_DENYNO);
+  HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return nullptr;
+  int fd = _open_osfhandle(reinterpret_cast<std::intptr_t>(h), _O_RDONLY | _O_BINARY);
+  if (fd < 0) {
+    CloseHandle(h);
+    return nullptr;
+  }
+  std::FILE* f = _fdopen(fd, "rb");
+  if (!f) _close(fd);
+  return f;
+}
+
+namespace {
+constexpr DWORD RETRY_MS = 50;
+
+bool in_use(DWORD e) {
+  return e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION;
+}
+
+// Replaces a file that others have open, if they allow it (open_read does). MoveFileEx refuses that even then. Only NTFS can do it.
+bool replace_open_file(const fs::path& from, const fs::path& to) {
+  HANDLE h = CreateFileW(from.c_str(), DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  std::error_code ec;
+  std::wstring name = fs::absolute(to, ec).wstring();
+  std::replace(name.begin(), name.end(), L'/', L'\\');
+  std::vector<std::uint64_t> buf((sizeof(FILE_RENAME_INFO) + name.size() * sizeof(wchar_t)) / sizeof(std::uint64_t) + 1);
+  auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buf.data());
+  info->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+  info->FileNameLength = DWORD(name.size() * sizeof(wchar_t));
+  std::memcpy(info->FileName, name.c_str(), info->FileNameLength);
+  bool ok = !ec && SetFileInformationByHandle(h, FileRenameInfoEx, info, DWORD(buf.size() * sizeof(std::uint64_t)));
+  CloseHandle(h);
+  return ok;
+}
+}
+
+std::error_code move_file(const fs::path& from, const fs::path& to, bool replace, int& waitMs) {
+  for (;;) {
+    if (MoveFileExW(from.c_str(), to.c_str(), replace ? MOVEFILE_REPLACE_EXISTING : 0)) return {};
+    std::error_code ec = last_error();
+    if (!in_use(DWORD(ec.value()))) return ec;
+    if (replace && replace_open_file(from, to)) return {};
+    if (waitMs <= 0) return ec;
+    Sleep(RETRY_MS);
+    waitMs -= int(RETRY_MS);
+  }
+}
+
+bool can_replace(const fs::path& p, int waitMs) {
+  for (;; waitMs -= int(RETRY_MS)) {
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0,
+                           nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+      CloseHandle(h);
+      return true;
+    }
+    if (!in_use(GetLastError())) return true;
+    if (waitMs <= 0) return false;
+    Sleep(RETRY_MS);
+  }
 }
 
 std::FILE* open_write(const fs::path& p) {
@@ -337,8 +432,89 @@ std::error_code last_error() {
   return {int(GetLastError()), std::system_category()};
 }
 
+namespace {
+// A note is an NTFS alternate data stream. Windows keeps it with the file or folder when that is renamed or moved on the drive.
+HANDLE open_note(const fs::path& p, DWORD access, DWORD disposition) {
+  return CreateFileW((p.wstring() + L":localreel").c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, disposition,
+                     FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+}
+
+// Times that are set through a handle are not changed by what is done with that handle afterwards.
+HANDLE open_note_keeping_times(const fs::path& p, DWORD access, DWORD disposition) {
+  WIN32_FILE_ATTRIBUTE_DATA d;
+  if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &d)) return INVALID_HANDLE_VALUE;
+  HANDLE h = open_note(p, access | FILE_WRITE_ATTRIBUTES, disposition);
+  if (h == INVALID_HANDLE_VALUE || SetFileTime(h, nullptr, &d.ftLastAccessTime, &d.ftLastWriteTime)) return h;
+  DWORD e = GetLastError();
+  CloseHandle(h);
+  SetLastError(e);
+  return INVALID_HANDLE_VALUE;
+}
+}
+
+bool notes_supported(const fs::path& dir) {
+  wchar_t volume[MAX_PATH + 1];
+  DWORD flags = 0;
+  return GetVolumePathNameW(dir.c_str(), volume, MAX_PATH + 1) &&
+         GetVolumeInformationW(volume, nullptr, 0, nullptr, nullptr, &flags, nullptr, 0) && (flags & FILE_NAMED_STREAMS);
+}
+
+std::string read_note(const fs::path& p) {
+  HANDLE h = open_note(p, GENERIC_READ, OPEN_EXISTING);
+  if (h == INVALID_HANDLE_VALUE) return {};
+  // No path is that long, so a longer note is not from this program.
+  LARGE_INTEGER size{};
+  if (!GetFileSizeEx(h, &size) || size.QuadPart > 256 * 1024) size.QuadPart = 0;
+  std::string s(std::size_t(size.QuadPart), '\0');
+  DWORD n = 0;
+  if (!ReadFile(h, s.data(), DWORD(s.size()), &n, nullptr)) n = 0;
+  CloseHandle(h);
+  s.resize(n);
+  return s;
+}
+
+std::size_t note_size(const fs::path& p) {
+  HANDLE h = CreateFileW(p.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  alignas(FILE_STREAM_INFO) char buf[4096];
+  bool ok = GetFileInformationByHandleEx(h, FileStreamInfo, buf, sizeof buf) != 0;
+  CloseHandle(h);
+  constexpr std::wstring_view NAME = L":localreel:$DATA";
+  for (const char* at = buf; ok;) {
+    const auto* s = reinterpret_cast<const FILE_STREAM_INFO*>(at);
+    if (std::wstring_view(s->StreamName, s->StreamNameLength / sizeof(wchar_t)) == NAME) return std::size_t(s->StreamSize.QuadPart);
+    if (!s->NextEntryOffset) break;
+    at += s->NextEntryOffset;
+  }
+  return 0;
+}
+
+std::error_code write_note(const fs::path& p, const std::string& text) {
+  HANDLE h = open_note_keeping_times(p, GENERIC_WRITE, OPEN_ALWAYS);
+  if (h == INVALID_HANDLE_VALUE) return last_error();
+  DWORD n = 0;
+  bool ok = WriteFile(h, text.data(), DWORD(text.size()), &n, nullptr) && n == text.size() && SetEndOfFile(h);
+  std::error_code ec = ok ? std::error_code() : last_error();
+  CloseHandle(h);
+  return ec;
+}
+
+void remove_note(const fs::path& p) {
+  HANDLE h = open_note_keeping_times(p, DELETE, OPEN_EXISTING);
+  if (h == INVALID_HANDLE_VALUE) return;
+  FILE_DISPOSITION_INFO gone{TRUE};
+  SetFileInformationByHandle(h, FileDispositionInfo, &gone, sizeof gone);
+  CloseHandle(h);
+}
+
 bool seek(std::FILE* f, std::uint64_t off) {
   return _fseeki64(f, std::int64_t(off), SEEK_SET) == 0;
+}
+
+std::uint64_t open_size(std::FILE* f) {
+  std::int64_t n = _filelengthi64(_fileno(f));
+  return n > 0 ? std::uint64_t(n) : 0;
 }
 
 FileLock::FileLock(const fs::path& p) {
@@ -351,6 +527,26 @@ FileLock::~FileLock() {
   if (held()) CloseHandle(reinterpret_cast<HANDLE>(handle));
 }
 
+std::uint32_t file_version(const fs::path& p) {
+  HMODULE m = LoadLibraryExW(p.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+  if (!m) return 0;
+  std::uint32_t version = 0;
+  // 16 is RT_VERSION, which has no wide form without UNICODE.
+  HRSRC r = FindResourceW(m, MAKEINTRESOURCEW(VS_VERSION_INFO), MAKEINTRESOURCEW(16));
+  HGLOBAL h = r ? LoadResource(m, r) : nullptr;
+  const char* data = h ? static_cast<const char*>(LockResource(h)) : nullptr;
+  DWORD size = r ? SizeofResource(m, r) : 0;
+  // The fixed part begins with its own signature, on a multiple of 4.
+  for (DWORD i = 0; data && i + sizeof(VS_FIXEDFILEINFO) <= size; i += 4) {
+    VS_FIXEDFILEINFO info;
+    std::memcpy(&info, data + i, sizeof info);
+    if (info.dwSignature != VS_FFI_SIGNATURE) continue;
+    version = info.dwFileVersionLS;
+    break;
+  }
+  FreeLibrary(m);
+  return version;
+}
 HwInfo hardware() {
   HwInfo hw;
   MEMORYSTATUSEX ms{};
@@ -437,7 +633,13 @@ bool net_init() {
   return WSAStartup(MAKEWORD(2, 2), &d) == 0;
 }
 
-sock_t listen_tcp(int port, std::string& err) {
+namespace {
+std::string port_error() {
+  return "WSA code " + std::to_string(WSAGetLastError()) + " (the port may be in use)";
+}
+}
+
+sock_t bind_tcp(int port, std::string& err) {
   SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (s == INVALID_SOCKET) {
     err = "socket() failed, code " + std::to_string(WSAGetLastError());
@@ -449,18 +651,24 @@ sock_t listen_tcp(int port, std::string& err) {
   a.sin_family = AF_INET;
   a.sin_port = htons(u_short(port));
   a.sin_addr.s_addr = htonl(INADDR_ANY);
-  if (bind(s, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || listen(s, SOMAXCONN) != 0) {
-    err = "WSA code " + std::to_string(WSAGetLastError()) + " (the port may be in use)";
+  if (bind(s, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
+    err = port_error();
     closesocket(s);
     return BAD_SOCK;
   }
   return sock_t(s);
 }
 
+bool listen_tcp(sock_t s, std::string& err) {
+  if (listen(SOCKET(s), SOMAXCONN) == 0) return true;
+  err = port_error();
+  return false;
+}
+
 sock_t accept_conn(sock_t s) {
   SOCKET c = accept(SOCKET(s), nullptr, nullptr);
   if (c == INVALID_SOCKET) return BAD_SOCK;
-  DWORD timeout = 120000;
+  DWORD timeout = 30000;
   setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof timeout);
   return sock_t(c);
 }
@@ -491,6 +699,8 @@ void close_sock(sock_t s) {
 
 void shutdown_sock(sock_t s) {
   shutdown(SOCKET(s), SD_BOTH);
+  // shutdown alone leaves a thread that waits for data there until the other side closes.
+  CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
 }
 
 void wake_listener(int port) {

@@ -9,8 +9,10 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -31,6 +33,8 @@
 
 namespace {
 
+using Clock = std::chrono::steady_clock;
+
 constexpr std::uint64_t MIN_RAM_MB = 7680;
 constexpr std::uint64_t GPU_MIN_VRAM_MB = 3500;
 constexpr unsigned CPU_MIN_THREADS = 8;
@@ -48,6 +52,8 @@ constexpr std::size_t GIBBERISH_SHARE_NUM = 3, GIBBERISH_SHARE_DEN = 5;
 constexpr std::size_t GIBBERISH_RUN = 5;
 constexpr double STRETCHED_MIN_SEC = 20;
 constexpr std::size_t STRETCHED_MAX_WORDS = 5;
+constexpr long long STRETCHED_PAIR_MS = 15000;
+constexpr long long WHISPER_WINDOW_MS = 29900, LATE_PHRASE_MS = 5000, DIALOGUE_GAP_MS = 2000;
 constexpr std::size_t UNSPACED_LETTERS_PER_WORD = 3;
 constexpr std::size_t NOISE_MIN_CUES = 10;
 constexpr std::size_t NOISE_PERCENT = 75;
@@ -69,18 +75,29 @@ constexpr float LEVEL_RISE_DB = 6, SILENCE_BELOW_PEAK_DB = 50;
 constexpr std::size_t BATCH_MAX_FILES = 16;
 constexpr std::uintmax_t BATCH_MAX_BYTES = 64u << 20;
 constexpr std::uint64_t VRAM_RESERVE_MB = 384;
+// It normally answers within a second, but can hang when the driver has a problem.
+constexpr unsigned NVIDIA_SMI_TIMEOUT_MS = 10000;
 constexpr double VRAM_MAX_MB = 1u << 24;
 constexpr int LETTER_UNITS = 3, CJK_UNITS = 7;
 constexpr int LINE_UNITS = 42 * LETTER_UNITS;
 constexpr int CUE_UNITS = 2 * LINE_UNITS;
 constexpr int OLLAMA_PORT = 11434;
-constexpr int OLLAMA_TIMEOUT_SEC = 600;
+constexpr int OLLAMA_TIMEOUT_SEC = 600, OLLAMA_STATUS_SEC = 5;
+constexpr unsigned VERSION_TIMEOUT_MS = 10000;
 constexpr std::size_t OLLAMA_MAX_RESPONSE = 16u << 20;
+// Waits before the second and the third try of a line.
+constexpr int OLLAMA_RETRY_SEC[] = {1, 4};
+// What Ollama already translated of a video, kept until its translation is finished: <hash>.<code>.partial.
+constexpr const char* PARTIAL_EXT = ".partial";
+constexpr std::size_t PARTIAL_EVERY = 20;
 constexpr std::string_view SOURCE_HEADER = "Source-SHA256: ";
 constexpr std::string_view MARKER_BLOCK = "NOTE LocalReel-Whisper-Version: ";
 constexpr std::string_view MARKER_HINT = "localreel-whisper";
 constexpr auto WATCH_INTERVAL = std::chrono::milliseconds(20);
 constexpr const char* PIN_FILE = "languages.json";
+// What ID.orig.skip holds when the language check found no speech. An empty file means that Whisper ran and gave no usable line.
+constexpr std::string_view SKIP_NO_LANGUAGE = "no language\n";
+constexpr const char* CHOOSE_LANGUAGE = "If someone talks in it, choose the spoken language in Source language (--lang)";
 constexpr const char* EXPORT_DIR = "subtitles-export";
 constexpr const char* LOCK_BUSY =
     "[ERROR] Another scan, restore or sub is running in this folder. Wait for it to finish or stop it, then start sub again.\n";
@@ -224,7 +241,11 @@ void query_gpu(SubStatus& s) {
   // Normal on a PC without an NVIDIA GPU, so this is not a gpuProblem; print_status shows it.
   if (smi.empty()) return;
   os::RunResult r = os::run({u8s(smi), "--query-gpu=memory.total,memory.free,driver_version,name", "--format=csv,noheader,nounits"},
-                            os::Capture::Stdout);
+                            os::Capture::Stdout, {}, NVIDIA_SMI_TIMEOUT_MS);
+  if (r.timedOut) {
+    s.gpuProblem = "nvidia-smi did not answer within " + std::to_string(NVIDIA_SMI_TIMEOUT_MS / 1000) + " s";
+    return;
+  }
   if (r.code != 0) {
     s.gpuProblem = "nvidia-smi failed (exit code " + std::to_string(r.code) + ")";
     return;
@@ -340,7 +361,7 @@ void judge_hardware(SubStatus& s, const fs::path& dir) {
       if (installed) file = variant;
     }
     bool supported = (s.gpuOk && s.vramMB >= m.minVramMB) || (s.cpuOk && s.hw.ramMB >= m.minRamMB);
-    s.models.push_back({m.name, file, m.translates, supported, installed});
+    s.models.push_back({m.name, file, m.translates, supported, installed, m.file.size});
   }
 }
 
@@ -382,9 +403,9 @@ std::string model_limit(const SubStatus& s, const std::string& model, const std:
   return {};
 }
 
-int ollama_http(const char* method, const char* path, const std::string& body, std::string& out) {
+int ollama_http(const char* method, const char* path, const std::string& body, std::string& out, int timeoutSec = OLLAMA_TIMEOUT_SEC) {
   out.clear();
-  os::sock_t s = os::connect_loopback(OLLAMA_PORT, OLLAMA_TIMEOUT_SEC);
+  os::sock_t s = os::connect_loopback(OLLAMA_PORT, timeoutSec);
   if (s == os::BAD_SOCK) return 0;
   std::string req = std::string(method) + " " + path + " HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n" +
                     "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
@@ -452,6 +473,7 @@ struct Cue {
   std::string timing, text;
   long long speechMs = -1, dtwMs = -1;
   std::size_t raw = 0;
+  long long speechEndMs = -1;
 };
 
 struct Vtt {
@@ -760,8 +782,24 @@ bool in_parentheses(const std::string& text) {
   return (text.starts_with("(") || text.starts_with("（")) && (text.ends_with(")") || text.ends_with("）"));
 }
 
+// One word said twice with a long time between is made up like any other stretched phrase. A longer row can be singing or a real sound.
+bool stretched_pair(const Cue& c) {
+  return c.speechMs >= 0 && c.speechEndMs - c.speechMs >= STRETCHED_PAIR_MS && letter_words(c.text).size() == 2;
+}
+
 bool stretched_phrase(const Cue& c) {
-  return !in_parentheses(c.text) && cue_seconds(c) >= STRETCHED_MIN_SEC && word_count(c.text) <= STRETCHED_MAX_WORDS && !repeated_syllable(c.text);
+  return !in_parentheses(c.text) && cue_seconds(c) >= STRETCHED_MIN_SEC && word_count(c.text) <= STRETCHED_MAX_WORDS &&
+         (!repeated_syllable(c.text) || stretched_pair(c));
+}
+
+// Whisper also lets a real phrase begin in the silence before it. Then its words come at the very end and the next word is spoken
+// right after them, measured from word to word because the lines themselves often touch. A made-up phrase fills the whole window of
+// 30 s, stands alone or is a copy of the next one.
+bool late_phrase(const Cue& c, const Cue& next) {
+  long long start = 0, end = 0;
+  return c.speechMs >= 0 && cue_times(c, start, end) && end - start < WHISPER_WINDOW_MS && c.speechMs < end &&
+         end - c.speechMs <= LATE_PHRASE_MS && next.speechMs >= 0 && next.speechMs - c.speechEndMs <= DIALOGUE_GAP_MS &&
+         !stretched_phrase(next) && repeat_key(c.text) != repeat_key(next.text);
 }
 
 int glyph_units(std::uint32_t cp) {
@@ -1181,7 +1219,12 @@ NoiseCount drop_bad_cues(Vtt& v, long long offsetMs = 0) {
   std::size_t marks = drop(no_letter_or_digit);
   std::size_t junk = drop(gibberish);
   std::size_t tags = drop(tags_only);
-  std::size_t stretched = drop(stretched_phrase);
+  std::size_t stretched = v.cues.size();
+  std::vector<Cue> kept;
+  for (std::size_t i = 0; i < v.cues.size(); i++)
+    if (!stretched_phrase(v.cues[i]) || (i + 1 < v.cues.size() && late_phrase(v.cues[i], v.cues[i + 1]))) kept.push_back(v.cues[i]);
+  v.cues = std::move(kept);
+  stretched -= v.cues.size();
   if (marks) std::printf("  removed %zu cues without letters or digits\n", marks);
   if (junk) std::printf("  removed %zu gibberish cues\n", junk);
   if (tags) std::printf("  removed %zu cues with only [tags] or *tags*\n", tags);
@@ -1492,6 +1535,7 @@ void read_speech_starts(const std::string& data, Vtt& v) {
     auto t = std::find_if(tokens->a.begin(), tokens->a.end(), speech_token);
     if (t == tokens->a.end()) continue;
     v.cues[i].speechMs = std::llround(t->get("t_dtw")->n * 10);
+    v.cues[i].speechEndMs = std::llround(std::find_if(tokens->a.rbegin(), tokens->a.rend(), speech_token)->get("t_dtw")->n * 10);
     v.cues[i].dtwMs = cue_speech_ms(v.cues[i], &segs->a[i]);
   }
 }
@@ -1500,7 +1544,9 @@ struct Decode {
   std::string label, base, detected, error;
   Vtt vtt;
   long long audioMs = 0;
-  bool ok = false;
+  bool ok = false, noSpeech = false;
+  // The SHA-256 of the track that was written while the batch was still running.
+  std::string savedSha;
 };
 
 std::vector<std::string> whisper_args(const SubStatus& s, const std::vector<Decode*>& files, const std::string& lang, bool translate,
@@ -1567,8 +1613,9 @@ bool confirm(const std::string& question) {
   return line[0] == 'y' || line[0] == 'Y';
 }
 
+// `again` says whether another try can help: not after a full timeout, and not when Ollama refuses the request itself.
 bool ollama_translate(const std::string& model, const std::string& from, const std::string& to, const std::string& text,
-                      std::string& out, std::string& err) {
+                      std::string& out, std::string& err, bool& again) {
   std::string prompt = "Translate this video subtitle line from " + lang_name(from) + " to " + lang_name(to) +
                        ". Reply with the translation only, without quotes, notes or explanations.\n\n" + text;
   std::string body = "{\"model\":";
@@ -1577,7 +1624,9 @@ bool ollama_translate(const std::string& model, const std::string& from, const s
   json_str(body, prompt);
   body += ",\"stream\":false,\"options\":{\"temperature\":0}}";
   std::string resp;
+  Clock::time_point start = Clock::now();
   int code = ollama_http("POST", "/api/generate", body, resp);
+  again = (code < 400 || code >= 500) && Clock::now() - start < std::chrono::seconds(OLLAMA_TIMEOUT_SEC - 1);
   Json j;
   bool parsed = json_parse(resp, j) && j.kind == Json::Obj;
   if (code != 200 || !parsed) {
@@ -1591,8 +1640,6 @@ bool ollama_translate(const std::string& model, const std::string& from, const s
 struct SubVideo {
   std::string rel, hash;
 };
-
-using Clock = std::chrono::steady_clock;
 
 struct Times {
   Clock::duration extract{}, whisper{}, post{}, ollama{};
@@ -1611,8 +1658,8 @@ struct Timer {
   Timer& operator=(const Timer&) = delete;
 };
 
-std::vector<SubVideo> list_videos(const fs::path& root, Manifest& m) {
-  Tree t = collect_tree(root);
+std::vector<SubVideo> list_videos(const fs::path& root, Manifest& m, const std::atomic<bool>* stop = nullptr) {
+  Tree t = collect_tree(root, stop);
   sync_manifest(t, m);
   std::vector<SubVideo> out;
   for (const auto& rel : t.files) {
@@ -1665,12 +1712,13 @@ struct Run {
   const SubOptions& o;
   fs::path root, thumbDir;
   std::size_t written = 0, skipped = 0, marked = 0, noAudio = 0, noise = 0;
-  bool oomHandled = false;
+  bool oomHandled = false, ollamaFailed = false;
   std::string shown;
   std::map<std::string, std::string> pins;
   Times times;
   Progress progress;
   std::vector<Failure> failures;
+  std::vector<std::string> noLanguage;
   Backend backend;
   RunFiles files;
 };
@@ -1939,14 +1987,15 @@ std::string proven_version(Backend& b, const fs::path& cli, const fs::path& load
   return {};
 }
 
-os::RunResult run_cli(Run& r, const std::vector<std::string>& args, std::string& version) {
+os::RunResult run_cli(Run& r, const std::vector<std::string>& args, std::string& version,
+                      const std::function<void(std::string_view)>& live = {}) {
   version.clear();
-  if (r.backend.version.empty()) return os::run(args, os::Capture::All, r.thumbDir);
+  if (r.backend.version.empty()) return os::run(args, os::Capture::All, r.thumbDir, 0, live);
   fs::path loaded;
   std::jthread watch([&](std::stop_token stop) {
     while (!stop.stop_requested() && (loaded = loaded_whisper_dll(r.s.whisper)).empty()) std::this_thread::sleep_for(WATCH_INTERVAL);
   });
-  os::RunResult res = os::run(args, os::Capture::All, r.thumbDir);
+  os::RunResult res = os::run(args, os::Capture::All, r.thumbDir, 0, live);
   watch.request_stop();
   watch.join();
   if (res.code == 0) version = proven_version(r.backend, r.s.whisper, loaded);
@@ -1981,9 +2030,27 @@ bool run_whisper(Run& r, Decode& d, const std::string& lang, bool translate) {
   }
 }
 
+// Saves a finished result at once when it returns true, see keep_result.
+using Keep = std::function<bool(Decode&)>;
+
+// Whether the log shows that the first `n` files were taken in the order of the batch, so that none was dropped before them.
+bool same_order(const std::string& log, const std::vector<Decode*>& batch, std::size_t n) {
+  constexpr std::string_view KEY = "processing 'sub-";
+  std::size_t at = 0;
+  for (std::size_t i = 0; i < n; i++) {
+    at = log.find(KEY, at);
+    if (at == std::string::npos) return false;
+    std::string want = "processing '" + batch[i]->base + ".wav'";
+    if (log.compare(at, want.size(), want) != 0) return false;
+    at += want.size();
+  }
+  return true;
+}
+
 // whisper-cli pairs -f and -of by position and drops a missing input from its list, which would shift every later result to the
-// wrong video. So a batch counts only as a whole: exit code 0 and a readable result for each input.
-void run_batch(Run& r, const std::vector<Decode*>& batch, const std::string& lang, bool translate) {
+// wrong video. So a batch counts only as a whole: exit code 0 and a readable result for each input. Only a result that is
+// followed by the next one, in a log that shows the right order, is given to `keep` before the end.
+void run_batch(Run& r, const std::vector<Decode*>& batch, const std::string& lang, bool translate, const Keep& keep) {
   Clock::time_point start = Clock::now(), end = start;
   const char* dtw = usable_dtw(r.s, translate);
   std::vector<std::string> args = whisper_args(r.s, batch, lang, translate, dtw);
@@ -1991,15 +2058,28 @@ void run_batch(Run& r, const std::vector<Decode*>& batch, const std::string& lan
   std::fflush(stdout);
   std::atomic<bool> done{false};
   os::RunResult res;
-  std::string version;
-  std::thread worker([&] {
-    res = run_cli(r, args, version);
+  std::string version, log;
+  std::mutex logLock;
+  std::jthread worker([&] {
+    res = run_cli(r, args, version, [&](std::string_view part) {
+      std::lock_guard<std::mutex> g(logLock);
+      log += part;
+    });
     end = Clock::now();
     done = true;
   });
-  std::size_t shown = 0;
+  std::size_t shown = 0, next = 0;
   while (!done) {
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    for (std::error_code ec; lang != "auto" && next + 1 < batch.size() && fs::exists(r.thumbDir / (batch[next + 1]->base + ".vtt"), ec); next++) {
+      {
+        std::lock_guard<std::mutex> g(logLock);
+        if (!same_order(log, batch, next + 2)) break;
+      }
+      Decode& d = *batch[next];
+      d.ok = read_output(r.thumbDir, d, dtw);
+      if (d.ok) d.ok = keep(d);
+    }
     std::size_t ready = std::size_t(std::count_if(batch.begin(), batch.end(), [&](const Decode* d) {
       std::error_code ec;
       return fs::exists(r.thumbDir / (d->base + ".vtt"), ec);
@@ -2015,12 +2095,17 @@ void run_batch(Run& r, const std::vector<Decode*>& batch, const std::string& lan
   r.times.whisper += end - start;
   Timer t(r.times.post);
   bool ok = res.code == 0;
+  std::size_t kept = 0;
   for (Decode* d : batch) {
+    if (d->ok) {
+      kept++;
+      continue;
+    }
     if (lang == "auto") d->detected = detected_lang(log_of(res.out, d->base));
     ok = ok && read_output(r.thumbDir, *d, dtw) && (lang != "auto" || !d->detected.empty());
   }
   for (Decode* d : batch) {
-    d->ok = ok;
+    d->ok = ok || d->ok;
     d->vtt.whisper = version;
     remove_output(r.thumbDir, d->base);
   }
@@ -2028,28 +2113,33 @@ void run_batch(Run& r, const std::vector<Decode*>& batch, const std::string& lan
   bool oom = runs_on_gpu(r.s) && out_of_vram(res.out);
   warn((oom ? std::string("The batch ran out of GPU memory (VRAM)")
             : "whisper-cli did not finish the batch (exit code " + std::to_string(res.code) + "): " + tail(res.out, 400)) +
-       "\n  Its results are not used; each video is done on its own now.");
+       (kept ? "\n  The " + std::to_string(kept) + " results that were already saved stay; each other video is done on its own now."
+             : "\n  Its results are not used; each video is done on its own now."));
 }
 
-void transcribe(Run& r, const std::vector<Decode*>& files, const std::string& lang, bool translate) {
+void transcribe(Run& r, const std::vector<Decode*>& files, const std::string& lang, bool translate, const Keep& keep) {
   std::vector<Decode*> batch;
   for (Decode* d : files) {
     std::error_code ec;
     std::uintmax_t size = fs::file_size(r.thumbDir / (d->base + ".wav"), ec);
     if (!ec && size >= MIN_PART_WAV_BYTES) batch.push_back(d);
   }
-  if (batch.size() > 1) run_batch(r, batch, lang, translate);
+  if (batch.size() > 1) run_batch(r, batch, lang, translate, keep);
   for (Decode* d : files) {
-    if (d->ok) continue;
-    show(r, d->label);
-    run_whisper(r, *d, lang, translate);
+    if (!d->ok) {
+      show(r, d->label);
+      run_whisper(r, *d, lang, translate);
+    }
+    if (d->ok && d->savedSha.empty()) keep(*d);
   }
 }
 
-void remove_translations(const fs::path& thumbDir, const std::string& videoHash) {
+// The translation into `keep` stays until Ollama has finished the new one.
+void remove_translations(const fs::path& thumbDir, const std::string& videoHash, const std::string& keep = {}) {
   std::error_code ec;
   for (const auto& e : fs::directory_iterator(thumbDir, ec)) {
     std::string name = u8s(e.path().filename()), hash, code;
+    if (!keep.empty() && name == videoHash + "." + keep + ".vtt") continue;
     if (name.ends_with(".skip")) name.replace(name.size() - 5, 5, ".vtt");
     if (!sub_track_name(name, hash, code) || hash != videoHash || code == "orig") continue;
     std::error_code ec2;
@@ -2057,15 +2147,82 @@ void remove_translations(const fs::path& thumbDir, const std::string& videoHash)
   }
 }
 
-std::string translate_cues(const Run& r, const std::string& hash, const Vtt& orig, Vtt& tgt) {
+// The lines are found by their text, so they stay usable when the cues are cut or timed in another way.
+struct Partial {
+  fs::path path;
+  std::string model, from;
+  std::map<std::string, std::string> lines;
+  std::size_t unsaved = 0;
+
+  void load() {
+    std::error_code ec;
+    Json j;
+    if (!fs::exists(path, ec) || !json_parse(read_file(path), j) || j.str("model") != model || j.str("from") != from) return;
+    if (const Json* l = j.get("lines"))
+      for (const auto& [text, t] : l->o)
+        if (t.kind == Json::Str) lines[text] = t.s;
+  }
+  void save() {
+    std::string o = "{\"model\":";
+    json_str(o, model);
+    o += ",\"from\":";
+    json_str(o, from);
+    o += ",\"lines\":{";
+    for (const auto& [text, t] : lines) {
+      if (o.back() != '{') o += ',';
+      o += '\n';
+      json_str(o, text);
+      o += ':';
+      json_str(o, t);
+    }
+    try {
+      write_atomic(path, o + "}}\n");
+    } catch (const std::exception& e) {
+      warn(std::string("The unfinished translation could not be kept: ") + e.what());
+    }
+    unsaved = 0;
+  }
+};
+
+// After a video that failed, the next ones get a single try until Ollama answers again.
+bool translate_line(Run& r, const std::string& from, const std::string& line, std::string& text, std::string& err) {
+  for (std::size_t n = 0;; n++) {
+    bool again = false;
+    if (ollama_translate(r.o.ollamaModel, from, r.o.translate, line, text, err, again)) {
+      r.ollamaFailed = false;
+      return true;
+    }
+    if (!again || r.ollamaFailed || n == std::size(OLLAMA_RETRY_SEC)) break;
+    std::printf("  Ollama: %s. Trying this line again in %d s...\n", err.c_str(), OLLAMA_RETRY_SEC[n]);
+    std::fflush(stdout);
+    std::this_thread::sleep_for(std::chrono::seconds(OLLAMA_RETRY_SEC[n]));
+  }
+  r.ollamaFailed = true;
+  return false;
+}
+
+std::string translate_cues(Run& r, const std::string& hash, const Vtt& orig, Vtt& tgt) {
   std::size_t kept = 0;
+  Partial partial{r.thumbDir / (hash + "." + r.o.translate + PARTIAL_EXT), r.o.ollamaModel, orig.lang, {}};
+  partial.load();
+  if (!partial.lines.empty()) std::printf("  going on with the unfinished translation, %zu lines are done\n", partial.lines.size());
+  // Written at once: next to an older translation it says that a new one is still to be made.
+  partial.save();
   for (std::size_t i = 0; i < orig.cues.size(); i++) {
     const Cue& c = orig.cues[i];
-    std::string text, err;
-    if (!c.text.empty() && !ollama_translate(r.o.ollamaModel, orig.lang, r.o.translate, one_line(c.text), text, err)) {
-      err = "Ollama translation failed at cue " + std::to_string(i + 1) + ": " + err;
-      warn(hash + ": " + err);
-      return err;
+    std::string text, err, line = one_line(c.text);
+    if (auto done = partial.lines.find(line); done != partial.lines.end()) {
+      text = done->second;
+    } else if (!c.text.empty()) {
+      if (!translate_line(r, orig.lang, line, text, err)) {
+        partial.save();
+        err = "Ollama translation failed at cue " + std::to_string(i + 1) + ": " + err + ". " + std::to_string(partial.lines.size()) +
+              " translated lines are kept, and the next run goes on from there";
+        warn(hash + ": " + err);
+        return err;
+      }
+      partial.lines[line] = text;
+      if (++partial.unsaved == PARTIAL_EVERY) partial.save();
     }
     if (text.empty() && !c.text.empty()) {
       text = c.text;
@@ -2113,12 +2270,14 @@ void translate_with_ollama(Run& r, Job& j) {
     error = translate_cues(r, j.hash, j.orig.vtt, tgt);
   }
   pass_done(r, j.hash);
-  if (error.empty()) save_translation(r, j, tgt);
-  else fail(r, j.hash, error);
+  if (!error.empty()) return fail(r, j.hash, error);
+  save_translation(r, j, tgt);
+  std::error_code ec;
+  fs::remove(r.thumbDir / (j.hash + "." + r.o.translate + PARTIAL_EXT), ec);
 }
 
 struct Need {
-  bool orig = false, target = false, noSpeech = false, noSpeechTarget = false;
+  bool orig = false, target = false, noSpeech = false, noSpeechTarget = false, noLanguage = false;
 };
 
 Need video_need(const Run& r, const std::string& hash) {
@@ -2130,9 +2289,13 @@ Need video_need(const Run& r, const std::string& hash) {
   Need n;
   n.orig = o.force || !has("orig.vtt");
   n.noSpeech = n.orig && !o.force && has("orig.skip");
+  // Without a language Whisper never ran, so a chosen one is a reason to try.
+  n.noLanguage = n.noSpeech && read_bytes(r.thumbDir / (hash + ".orig.skip")) == SKIP_NO_LANGUAGE;
+  if (n.noLanguage && (o.lang != "auto" || r.pins.count(hash))) n.noSpeech = n.noLanguage = false;
   if (o.translate.empty()) return n;
   bool hasTarget = has(o.translate + ".vtt");
-  n.target = o.force || !hasTarget || (o.outdated && !n.orig && sub_source_state(r.thumbDir, hash, o.translate) == SubSource::Stale);
+  n.target = o.force || !hasTarget || ((o.outdated || has(o.translate + PARTIAL_EXT)) && !n.orig &&
+                                       sub_source_state(r.thumbDir, hash, o.translate) == SubSource::Stale);
   n.noSpeechTarget = !n.orig && !hasTarget && !o.force && has(o.translate + ".skip");
   return n;
 }
@@ -2146,7 +2309,8 @@ bool prepare_video(Run& r, const SubVideo& v, Job& j) {
   j.needOrig = need.orig;
   j.needTgt = need.target;
   if (need.noSpeech) {
-    std::printf("  skipped (marked as no speech)\n");
+    if (need.noLanguage) std::printf("  skipped: an earlier language check found no speech. %s\n", CHOOSE_LANGUAGE);
+    else std::printf("  skipped (marked as no speech)\n");
     r.marked++;
     return false;
   }
@@ -2192,9 +2356,18 @@ bool prepare_video(Run& r, const SubVideo& v, Job& j) {
   return true;
 }
 
+// The mark keeps the next run from checking the same video again. Subtitles that are already there can be right, so they stay.
+void mark_no_language(Run& r, const Job& j) {
+  if (fs::exists(r.thumbDir / (j.hash + ".orig.vtt"))) return fail(r, j.hash, j.orig.error + ". The subtitles it already has are kept");
+  write_atomic(r.thumbDir / (j.hash + ".orig.skip"), std::string(SKIP_NO_LANGUAGE));
+  r.noLanguage.push_back(j.hash);
+  std::printf("  no subtitles were made. %s\n", CHOOSE_LANGUAGE);
+}
+
 void save_original(Run& r, Job& j) {
   const SubOptions& o = r.o;
   j.needTgt = false;
+  if (j.orig.noSpeech) return mark_no_language(r, j);
   if (!j.orig.ok) {
     fail(r, j.hash, j.orig.error);
     return;
@@ -2203,9 +2376,11 @@ void save_original(Run& r, Job& j) {
   fs::path origPath = r.thumbDir / (j.hash + ".orig.vtt"), skipPath = r.thumbDir / (j.hash + ".orig.skip");
   Vtt& orig = j.orig.vtt;
   orig.lang = j.lang != "auto" ? from_whisper_lang(j.lang) : j.orig.detected;
-  remove_translations(r.thumbDir, j.hash);
+  bool viaOllama = !o.translate.empty() && o.translate != "en" && orig.lang != o.translate;
+  remove_translations(r.thumbDir, j.hash, viaOllama ? o.translate : std::string());
   std::size_t saved = write_vtt(origPath, orig, j.orig.audioMs);
   if (!saved) {
+    if (viaOllama) remove_translations(r.thumbDir, j.hash);
     r.noise++;
     write_atomic(skipPath, "");
     return;
@@ -2406,7 +2581,9 @@ void decide_language(Decode& d, const std::vector<const LangSample*>& samples) {
     total += s->speechMs;
   }
   if (!total) {
-    std::printf("  language not sure: no speech in the samples, so Whisper decides from the first 30 s\n");
+    std::printf("  no speech in the samples, so the language is not known and not guessed\n");
+    d.noSpeech = true;
+    d.error = std::string("the language check found no speech. ") + CHOOSE_LANGUAGE;
     return;
   }
   std::string shares;
@@ -2466,7 +2643,7 @@ void sample_languages(Run& r, const std::vector<Decode*>& files) {
   std::fflush(stdout);
 }
 
-// Sets `detected`, or `error` when the language is not clear or the check failed. Neither is set when no speech was found.
+// Sets `detected`, or `error` when the language is not clear, no speech was found or the check failed.
 void detect_languages(Run& r, const std::vector<Decode*>& files) {
   if (files.empty()) return;
   try {
@@ -2486,7 +2663,48 @@ std::string run_lang(const Decode& d, const std::string& lang) {
   return lang == "auto" && !d.detected.empty() ? d.detected : lang;
 }
 
+// Writes a track before the other videos of the batch are done, so that Stop loses little. Only for a video that has no file in
+// the place of the new one yet: what is already there is replaced at the end of the batch, as a whole.
+bool keep_result(Run& r, Job& j, Decode& d) {
+  const bool original = &d == &j.orig;
+  const std::string code = original ? "orig" : r.o.translate;
+  if (r.o.force) return false;
+  try {
+    for (const auto& e : fs::directory_iterator(r.thumbDir)) {
+      std::string name = u8s(e.path().filename());
+      if (name.starts_with(original ? j.hash + "." : j.hash + "." + code + ".") && (name.ends_with(".vtt") || name.ends_with(".skip")))
+        return false;
+    }
+    show(r, j.orig.label);
+    if (original) save_original(r, j);
+    else save_translation(r, j, d.vtt);
+    fs::path p = r.thumbDir / (j.hash + "." + code + ".vtt");
+    d.savedSha = fs::exists(p) ? sha256_hex(read_bytes(p)) : "-";
+    return true;
+  } catch (const std::exception& e) {
+    warn(j.hash + ": " + e.what());
+    return false;
+  }
+}
+
+// The version of Whisper is only proven when its run has ended, so a track that was saved before gets it now.
+void add_version(Run& r, Job& j, Decode& d, const std::string& code) {
+  fs::path p = r.thumbDir / (j.hash + "." + code + ".vtt");
+  if (d.vtt.whisper.empty() || d.savedSha == "-") return;
+  std::string data = read_bytes(p);
+  Vtt now;
+  if (sha256_hex(data) != d.savedSha || !parse_vtt(data, now) || !now.whisper.empty()) return;
+  data.insert(data.find("\n\n") + 2, std::string(MARKER_BLOCK) + d.vtt.whisper + "\n\n");
+  write_atomic(p, data);
+  if (&d == &j.orig) j.sourceSha = sha256_hex(data);
+}
+
 void finish_batch(Run& r, std::vector<Job>& jobs) {
+  Keep keep = [&](Decode& d) {
+    for (Job& j : jobs)
+      if (&d == &j.orig || &d == &j.english) return keep_result(r, j, d);
+    return false;
+  };
   std::vector<Decode*> unknown;
   for (Job& j : jobs) {
     if (j.needOrig && j.lang == "auto") unknown.push_back(&j.orig);
@@ -2496,26 +2714,29 @@ void finish_batch(Run& r, std::vector<Job>& jobs) {
   std::map<std::string, std::vector<Decode*>> originals;
   for (Job& j : jobs)
     if (j.needOrig && j.orig.error.empty()) originals[run_lang(j.orig, j.lang)].push_back(&j.orig);
-  for (const auto& [lang, files] : originals) transcribe(r, files, lang, false);
+  for (const auto& [lang, files] : originals) transcribe(r, files, lang, false, keep);
   std::map<std::string, std::vector<Decode*>> english;
   for (Job& j : jobs)
     per_video(r, j, [&] {
       if (j.needOrig) {
         pass_done(r, j.hash);
-        save_original(r, j);
+        if (j.orig.savedSha.empty()) save_original(r, j);
+        else add_version(r, j, j.orig, "orig");
       }
       if (!j.needTgt) return;
       if (r.o.translate != "en") translate_with_ollama(r, j);
       else if (j.english.error.empty())
         english[j.orig.vtt.lang.empty() ? run_lang(j.english, "auto") : j.orig.vtt.lang].push_back(&j.english);
     });
-  for (const auto& [lang, files] : english) transcribe(r, files, lang, true);
+  for (const auto& [lang, files] : english) transcribe(r, files, lang, true, keep);
   if (r.o.translate == "en")
     for (Job& j : jobs)
       if (j.needTgt)
         per_video(r, j, [&] {
           pass_done(r, j.hash);
-          if (j.english.ok) save_translation(r, j, j.english.vtt);
+          if (!j.english.savedSha.empty()) add_version(r, j, j.english, r.o.translate);
+          else if (j.english.ok) save_translation(r, j, j.english.vtt);
+          else if (j.english.noSpeech) write_atomic(r.thumbDir / (j.hash + "." + r.o.translate + ".skip"), "");
           else fail(r, j.hash, j.english.error);
         });
   for (const Job& j : jobs) {
@@ -2880,8 +3101,23 @@ void update_catalog(const fs::path& root) {
   if (!fs::exists(root / TEMPLATE_HTML)) return;
   std::printf("[INFO] Updating the catalog so the player lists the current subtitles...\n");
   Manifest m = read_manifest(root);
-  sync_manifest(collect_tree(root), m);
+  Tree t = collect_tree(root);
+  sync_manifest(t, m);
+  // names_ready was true at the start, but a run can take hours.
+  if (!check_names(root, t, m, "sub", true)) throw std::runtime_error("the catalog page was not replaced, because the original names are missing");
   generate_catalog(root, m, false);
+}
+
+// For commands that end with a new catalog page, before they change anything. Names that only the files still carry are saved first,
+// so that every later step finds them in manifest.json.
+bool names_ready(const fs::path& root) {
+  Manifest m = read_manifest(root);
+  Tree t = collect_tree(root);
+  sync_manifest(t, m);
+  m.changed = false;
+  if (!check_names(root, t, m, "sub")) return false;
+  if (m.changed && t.complete) write_manifest(root, m);
+  return true;
 }
 
 void advance_undo(const fs::path& thumbDir, UndoTx& j, UndoPhase phase) {
@@ -3559,7 +3795,7 @@ int run_refilter(const fs::path& root, bool dryRun) {
   }
   if (dryRun) return folder_free(root) ? refilter(root, true) : 1;
   os::FileLock lock(root / THUMB_DIR / SUB_LOCK);
-  return lock_ready(lock) ? refilter(root, false) : 1;
+  return lock_ready(lock) && names_ready(root) ? refilter(root, false) : 1;
 }
 
 std::map<std::string, std::set<std::string>> list_tracks(const fs::path& thumbDir) {
@@ -4271,7 +4507,7 @@ int run_regeneration(const fs::path& root, const SubOptions& o) {
     return 0;
   }
   os::FileLock lock(thumbDir / SUB_LOCK);
-  if (!lock_ready(lock)) return 1;
+  if (!lock_ready(lock) || !names_ready(root)) return 1;
   std::set<std::string> blocked;
   if (o.expect.empty()) {
     remove_sub_temp(thumbDir);
@@ -4337,12 +4573,6 @@ int run_regeneration(const fs::path& root, const SubOptions& o) {
   if (counts[Regen::Done]) std::printf("[INFO] localreel sub --restore-regen ID puts back the files of a video from its newest backup.\n");
   if (r.times.videos) print_times(r.times);
   return counts[Regen::Done] == list.size() && !c.unread ? 0 : 1;
-}
-
-std::string mb_text(std::uint64_t bytes) {
-  char buf[32];
-  std::snprintf(buf, sizeof buf, "%.1f MB", double(bytes) / 1048576.0);
-  return buf;
 }
 
 const Download* primary_build(const SubStatus& s) {
@@ -4752,11 +4982,11 @@ FixPaste parse_fix_paste(std::string_view text) {
   return why.empty() ? p : fail(why);
 }
 
-std::vector<SubVideoName> sub_fixable_videos(const fs::path& root) {
+std::vector<SubVideoName> sub_fixable_videos(const fs::path& root, const std::atomic<bool>* stop) {
   Manifest m = read_manifest(root);
   std::vector<SubVideoName> out;
   fs::path thumbDir = root / THUMB_DIR;
-  for (const SubVideo& v : list_videos(root, m)) {
+  for (const SubVideo& v : list_videos(root, m, stop)) {
     std::error_code ec;
     if (fs::exists(thumbDir / (v.hash + ".orig.vtt"), ec) || fs::exists(thumbDir / (v.hash + ".orig.skip"), ec))
       out.push_back({v.hash, orig_rel(m, v.rel, false)});
@@ -4943,6 +5173,102 @@ std::string sub_setup_summary(const SubStatus& s, const std::string& model) {
   return out;
 }
 
+std::string mb_text(std::uint64_t bytes) {
+  char buf[32];
+  std::snprintf(buf, sizeof buf, "%.1f MB", double(bytes) / 1048576.0);
+  return buf;
+}
+
+SetupBytes sub_setup_bytes(const SubStatus& s, const std::string& model) {
+  Plan p = setup_plan(s, model);
+  return {p.build ? p.build->size : 0, p.model ? p.model->size : 0};
+}
+
+std::vector<PartStatus> part_status(const fs::path& root, const SubStatus& s) {
+  std::vector<PartStatus> out(N_PARTS);
+  fs::path dir = s.whisper.empty() ? root / WHISPER_DIR : s.whisper.parent_path();
+  PartStatus &whisper = out[PART_WHISPER], &model = out[PART_MODEL], &cuda = out[PART_CUDA], &ffmpeg = out[PART_FFMPEG], &ollama = out[PART_OLLAMA];
+  auto set = [](PartStatus& p, PartStatus::State state, std::string text) {
+    p.state = state;
+    p.text = std::move(text);
+  };
+
+  std::string tested = std::string("build ") + WHISPER_TESTED + " that Setup installs";
+  if (s.whisper.empty()) {
+    set(whisper, PartStatus::Missing, "not installed");
+  } else {
+    WhisperVersion v = whisper_version(s.whisper);
+    if (v.known) whisper.version = version_number(v.text);
+    std::string files;
+    try {
+      std::size_t same = std::max(pinned_files(dir, CPU_PINS), pinned_files(dir, CUDA_PINS));
+      files = same == N_PINS ? "the " + tested : same ? "only some files are from the " + tested : "not the " + tested;
+      if (same && same < N_PINS) whisper.state = PartStatus::Incomplete;
+      else whisper.state = PartStatus::Found;
+    } catch (const std::exception& e) {
+      whisper.state = PartStatus::Incomplete;
+      files = std::string("its files could not be checked: ") + e.what();
+    }
+    whisper.text = (v.known ? v.text : "version unknown (" + v.problem + ")") + ", " + files;
+  }
+
+  for (const SubModel& m : s.models)
+    if (m.installed) model.text += (model.text.empty() ? "" : ", ") + m.name;
+  if (model.text.empty() && !s.model.empty()) model.text = u8s(s.model.filename());
+  if (model.text.empty()) set(model, PartStatus::Missing, "not downloaded");
+  else model.state = PartStatus::Found;
+
+  std::size_t found = 0;
+  std::error_code ec;
+  for (const char* name : CUDA_LIBRARIES) found += fs::is_regular_file(dir / name, ec);
+  std::string count = std::to_string(found) + " of " + std::to_string(std::size(CUDA_LIBRARIES)) + " files";
+  if (!found && s.vramMB < GPU_MIN_VRAM_MB) {
+    set(cuda, PartStatus::NotNeeded, "not needed, this PC has no NVIDIA GPU that Whisper can use");
+  } else if (!found) {
+    set(cuda, PartStatus::Missing, "not installed, so Whisper runs on the CPU");
+  } else {
+    // NVIDIA writes CUDA 12.4.0 as 12040 at the end of the file version.
+    unsigned v = os::file_version(dir / CUDA_LIBRARIES[1]) & 0xFFFF;
+    if (v >= 1000) cuda.version = std::to_string(v / 1000) + "." + std::to_string(v % 1000 / 10);
+    bool all = found == std::size(CUDA_LIBRARIES);
+    set(cuda, all ? PartStatus::Found : PartStatus::Incomplete,
+        (cuda.version.empty() ? "version unknown" : "CUDA " + cuda.version) + ", " + count + (all ? "" : ", so Whisper cannot use the GPU"));
+  }
+
+  auto version_of = [](const fs::path& exe, std::string_view key) {
+    os::RunResult r = os::run({u8s(exe), "-version"}, os::Capture::Stdout, {}, VERSION_TIMEOUT_MS);
+    std::string line = clean_inline(r.out.substr(0, r.out.find_first_of("\r\n")));
+    if (r.code != 0 || !line.starts_with(key)) return std::string();
+    line.erase(0, key.size());
+    return line.substr(0, line.find(' '));
+  };
+  fs::path probe = os::find_program(root, "ffprobe");
+  if (s.ffmpeg.empty()) {
+    set(ffmpeg, PartStatus::Missing, probe.empty() ? "not found" : "ffmpeg not found, only ffprobe");
+  } else {
+    std::string a = version_of(s.ffmpeg, "ffmpeg version "), b = probe.empty() ? std::string() : version_of(probe, "ffprobe version ");
+    ffmpeg.version = version_number(a);
+    std::string shown = a.empty() ? "version unknown" : ffmpeg.version.empty() ? a : ffmpeg.version;
+    set(ffmpeg, probe.empty() || a.empty() ? PartStatus::Incomplete : PartStatus::Found,
+        shown + (probe.empty() ? ", ffprobe not found" : a == b ? ", ffprobe has the same version" : ", ffprobe " + (b.empty() ? "version unknown" : b)));
+  }
+
+  std::string body, name = ollama_default_model(s);
+  Json j;
+  bool up = os::net_init() && ollama_http("GET", "/api/version", "", body, OLLAMA_STATUS_SEC) == 200 && json_parse(body, j);
+  if (up) {
+    bool running = false, has = ollama_has_model(name, running);
+    std::string v = clean_inline(j.str("version"));
+    ollama.version = version_number(v);
+    set(ollama, PartStatus::Found, (v.empty() ? "version unknown" : v) + ", running, model " + name + (has ? " installed" : " not installed"));
+  } else if (!os::find_program({}, "ollama").empty()) {
+    set(ollama, PartStatus::Incomplete, "installed, but not running");
+  } else {
+    set(ollama, PartStatus::NotNeeded, "not installed, only for translations other than English");
+  }
+  return out;
+}
+
 std::string ollama_default_model(const SubStatus& s) {
   return s.vramMB > OLLAMA_SMALL_MAX_VRAM_MB ? OLLAMA_LARGE_MODEL : OLLAMA_SMALL_MODEL;
 }
@@ -4992,7 +5318,7 @@ int subtitles(const fs::path& root, const SubOptions& opts) {
       return 0;
     }
     os::FileLock lock(root / THUMB_DIR / SUB_LOCK);
-    return lock_ready(lock) ? run_recover(root) : 1;
+    return lock_ready(lock) && names_ready(root) ? run_recover(root) : 1;
   }
   if (!opts.regenerate.empty()) return opts.dryRun ? list_regeneration(root, opts) : run_regeneration(root, opts);
   if (!opts.exportAs.empty()) return export_tracks(root, opts);
@@ -5002,7 +5328,7 @@ int subtitles(const fs::path& root, const SubOptions& opts) {
       return 1;
     }
     os::FileLock lock(root / THUMB_DIR / SUB_LOCK);
-    return lock_ready(lock) ? run_undo(root, opts.undo) : 1;
+    return lock_ready(lock) && names_ready(root) ? run_undo(root, opts.undo) : 1;
   }
   if (!opts.restoreRegen.empty()) {
     if (!fs::exists(root / THUMB_DIR)) {
@@ -5010,7 +5336,7 @@ int subtitles(const fs::path& root, const SubOptions& opts) {
       return 1;
     }
     os::FileLock lock(root / THUMB_DIR / SUB_LOCK);
-    return lock_ready(lock) ? run_restore(root, opts.restoreRegen) : 1;
+    return lock_ready(lock) && names_ready(root) ? run_restore(root, opts.restoreRegen) : 1;
   }
   SubStatus s = sub_status(root);
   SubOptions o = opts;
@@ -5049,9 +5375,11 @@ int subtitles(const fs::path& root, const SubOptions& opts) {
   check_free_vram(s, o.translate);
 
   Run r{s, o, root, root / THUMB_DIR};
+  // Asked before the folder is made, so that stopping here leaves no empty folder.
+  if (!fs::exists(r.thumbDir) && !names_ready(root)) return 1;
   fs::create_directories(r.thumbDir);
   os::FileLock lock(r.thumbDir / SUB_LOCK);
-  if (!lock_ready(lock)) return 1;
+  if (!lock_ready(lock) || !names_ready(root)) return 1;
   remove_sub_temp(r.thumbDir);
   Recovery rec = recover_all(root);
   Manifest m = read_manifest(root);
@@ -5095,9 +5423,19 @@ int subtitles(const fs::path& root, const SubOptions& opts) {
       std::string name = v != videos.end() ? original_name(m, v->rel) : "video not in the list";
       std::printf("  %s  %s: %s\n", f.hash.c_str(), name.c_str(), f.reason.c_str());
     }
+    if (!r.noLanguage.empty()) {
+      std::printf("[WARN] The language check found no speech in these videos, so no subtitles were made and no language was guessed:\n");
+      for (const std::string& hash : r.noLanguage) {
+        auto v = std::find_if(videos.begin(), videos.end(), [&](const SubVideo& x) { return x.hash == hash; });
+        std::printf("  %s  %s\n", hash.c_str(), original_name(m, v->rel).c_str());
+      }
+      std::printf("[INFO] If someone talks in one of them, choose the spoken language in Source language (--lang) and run again. For one video: "
+                  "localreel sub --redo ID --lang CODE\n");
+    }
     if (r.times.videos || r.times.ollama.count()) print_times(r.times);
   }
+  // Before the page, which another program can keep from being replaced.
+  if (!o.redo.empty() && r.written + r.noise + r.noLanguage.size()) write_pins(r.thumbDir, r.pins);
   update_catalog(root);
-  if (!o.redo.empty() && r.written + r.noise) write_pins(r.thumbDir, r.pins);
   return r.failures.empty() ? 0 : 1;
 }

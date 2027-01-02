@@ -50,7 +50,8 @@ USE ON WINDOWS
   - Scan & Open Catalog        Disguises files per the checked options (see DISGUISE
                                OPTIONS), builds previews and the catalog, then opens the
                                browser. "Select all" checks every option, "Default" goes
-                               back to .webm and Artist-main.
+                               back to .webm and Artist-main. "Preview" only lists the new
+                               names and changes nothing (see SCAN below).
   - Run Local Phone Server     Opens the catalog from a phone on the same Wi-Fi. The phone
                                address appears in the output box. Press Stop Server to end.
                                On first use Windows asks for admin rights to add a firewall
@@ -58,22 +59,56 @@ USE ON WINDOWS
                                See PHONE SERVER below.
   - Restore Original Names     Restores the original names of all disguised files and folders.
   - Auto Subtitles             Optional. Writes subtitles for every video (see AUTO SUBTITLES).
-                               Pick one of the Whisper models this PC can run. When
-                               whisper-cli or that model is missing, the button shows
-                               Setup and downloads them after a confirmation. A PC that
-                               fails the check gets Unavailable; the reason is shown.
+                               Pick one of the Whisper models this PC can run. The box at
+                               the top shows whether Whisper is ready. When whisper-cli or
+                               that model is missing, its Setup button downloads them
+                               after a confirmation, and Run is off until then. On a PC
+                               that fails the check the box shows the reason.
   - Fix Subtitle Part          Transcribes up to 30 seconds of one video again (see FIXING
                                ONE PART). Pick the video, type the start and end as the
                                player shows them (02:35 and 02:55), press Fix This Part.
+  - Components                 Shows the installed versions of whisper.cpp, its models, the
+                               CUDA libraries, FFmpeg and Ollama (see COMPONENTS).
+  Keyboard: Tab and Shift+Tab move through the controls and a frame shows the current one.
+  Enter or Space uses it; on the list of actions they press Run. The arrow keys choose an
+  action, a model or the language to translate to.
   From Command Prompt:
     localreel.exe scan
     localreel.exe scan --disguise webm,mp4,folders,artist
+    localreel.exe scan --dry-run
+    localreel.exe scan --jobs 1
     localreel.exe serve --port 8080
     localreel.exe restore
     localreel.exe sub --check
     localreel.exe sub --setup
     localreel.exe sub --translate en
   If "Windows protected your PC" appears, choose "More info" and then "Run anyway".
+
+SCAN
+  DRY RUN: scan --dry-run [--disguise LIST], or "Preview" to the left of Run, lists every file
+  and folder that a scan would rename (old name -> new name) and the totals. It writes
+  nothing and opens no browser.
+  PREVIEWS: scan makes the previews of two videos at the same time; --jobs 1 makes them one
+  by one. The progress is saved after every 5 previews, so a stopped scan goes on from about
+  there. When FFmpeg made no preview of a video in 3 scans, later scans skip that video until
+  the video or FFmpeg changes, and show how many were skipped.
+  LOCKED PAGE: scan and restore first check that localreel-active.html can be replaced. When
+  another program keeps it locked, or it is read-only, they stop before any file gets another
+  name.
+  FIRST SCAN: it saves the original names with the disguised files (see IMPORTANT), also for
+  files that an older version disguised. This happens once. In a test with 3,000 files the
+  whole first scan took about 5 seconds on an SSD and 102 seconds on a hard disk. From 250
+  files and folders on, lines with [PROGRESS] show how far it is.
+
+COMPONENTS
+  localreel components [--latest]
+  Shows what LocalReel uses on this PC, with the installed version and the release page:
+  whisper.cpp, the Whisper models, the CUDA libraries, FFmpeg with ffprobe, and Ollama
+  (optional). "Check latest versions", or --latest, asks GitHub for the newest release of
+  whisper.cpp, FFmpeg and Ollama, only when you press it. Nothing is installed from here.
+  Setup always uses the pinned whisper.cpp b5907 and checks each download by SHA-256; a
+  newer version is not tested with LocalReel. Without internet the page says so and
+  everything else keeps working.
 
 AUTO SUBTITLES (OPTIONAL)
   localreel sub [--model MODEL] [--lang auto|CODE] [--translate CODE]
@@ -111,15 +146,15 @@ AUTO SUBTITLES (OPTIONAL)
   whisper-cli the CPU-only limits apply, also on a PC with an NVIDIA GPU. Other PCs get
   "Hardware does not meet minimum requirements for auto-subtitles" and nothing is started
   or downloaded. Whisper and Ollama are not bundled.
-  When nvidia-smi cannot be run, ends with an error or reports no valid VRAM size, sub
-  prints the reason and does not use the GPU. When it is not on PATH, which is normal
-  without an NVIDIA GPU, sub gives no warning and uses no GPU; sub --check then shows
-  "not detected (nvidia-smi not found on PATH)".
+  When nvidia-smi cannot be run, ends with an error, does not answer within 10 seconds or
+  reports no valid VRAM size, sub prints the reason and does not use the GPU. When it is not
+  on PATH, which is normal without an NVIDIA GPU, sub gives no warning and uses no GPU;
+  sub --check then shows "not detected (nvidia-smi not found on PATH)".
   PCs with several NVIDIA GPUs have not been tested. sub reads only the GPU with the most
   total VRAM and does not tell whisper-cli which one to use. whisper-cli may run on
   another GPU with less VRAM; the hardware, model, driver and free VRAM checks may then
   not apply.
-  MODEL (the GUI lists only those this PC can run, marked ready or not downloaded):
+  MODEL (the GUI lists only those this PC can run, marked ready or with the download size):
     small           465.0 MB  any PC that passes the check
     medium          514.2 MB  3500 MB VRAM (GPU mode), or 15360 MB RAM and 8 threads
     large-v3       1031.1 MB  4000 MB VRAM (GPU mode), or 15360 MB RAM and 8 threads
@@ -173,8 +208,11 @@ AUTO SUBTITLES (OPTIONAL)
   present; after Stop or after deleting a track by hand, the next sub or scan updates it.
   In GPU mode up to 16 videos (64 MiB of WAV, about 35 minutes of audio) share one
   whisper-cli run, so the model is loaded once. In CPU-only mode each video has its own
-  run. The subtitles of a batch are saved when the whole batch is finished: Stop loses the
-  batch in progress. If a batch fails, its videos are run one by one.
+  run. The subtitles of a video are saved as soon as the result of the next video in the
+  batch is there, and those of the last one at the end. After Stop, the next run starts only
+  the videos again that were not saved. With --force, for a video that already has subtitle
+  files, and when no sample held speech, they are saved when the whole batch is finished.
+  If a batch fails, the saved results stay and its other videos are run one by one.
   Free VRAM is checked before the run; too little gives a warning, and the run starts
   anyway. When the GPU runs out of memory, sub asks once whether to continue with
   large-v3-turbo (medium with --translate en), if that model needs less VRAM and is
@@ -186,7 +224,12 @@ AUTO SUBTITLES (OPTIONAL)
   Detection can still pick a wrong language when a video has little speech. The GUI has no
   --force, but Redo video rebuilds one video. Whenever the original track is rebuilt, the
   old translations of that video are deleted and only the language chosen for this run is
-  made again.
+  made again. An old translation into that language stays until Ollama has finished the new
+  one.
+  When Ollama fails on a line, sub tries that line again after 1 and after 4 seconds, but not
+  when Ollama refuses the request or does not answer for 10 minutes. When the line still
+  fails, the video is listed as failed and the lines translated so far are kept in
+  .thumbnails\<hash>.<code>.partial. The next run with the same Ollama model goes on from there.
   LANGUAGE DETECTION: with Auto-detect, sub takes 3 to 5 samples of up to 30 seconds (1
   or 2 for a video under 3 minutes) from places that sound like speech, and one more
   from a section where no speech or no clear language was found. A language is chosen
@@ -194,7 +237,9 @@ AUTO SUBTITLES (OPTIONAL)
   speech are not counted; speech with a confidence below 0.5 counts as unclear. When no
   language has more than 60%, the video is listed as failed and saved subtitles stay:
   choose the language with --lang, or for one video with sub --redo <hash> --lang CODE.
-  When no sample holds speech, Whisper decides from the first 30 seconds.
+  When no sample holds speech, no language is guessed and no subtitles are made. The log
+  lists these videos and asks for the language. Later runs with Auto-detect skip them; a
+  run with a chosen or pinned language processes them. Saved subtitles stay.
   LANGUAGE PER VIDEO: the log shows the language of each new track as (detected), (from
   --lang) or (pinned). sub --languages lists it for every video, and the GUI shows it for
   the video picked under Fix Subtitle Part. A track without a saved language is listed as
@@ -234,11 +279,11 @@ AUTO SUBTITLES (OPTIONAL)
   such a file that keeps its size and time can go unnoticed. If the model or Whisper
   changes during a run, the run stops; if a video or its subtitles change, that video is
   skipped or fails and keeps its files. The exit code is 1 then.
-  In the GUI, "Regenerate..." next to the source language on the Auto Subtitles page does
+  In the GUI, "Regenerate" next to the source language on the Auto Subtitles page does
   the same with the model and language chosen there. It first counts without changing
   anything and then asks; Cancel is the default. "Include Legacy..." and "Only Outdated..."
   count again for the other scope. "Make Again" runs exactly what was shown. When something
-  changed in between, nothing is done; press "Regenerate..." to scan again. "Stop" waits
+  changed in between, nothing is done; press "Regenerate" to scan again. "Stop" waits
   until Whisper has ended and offers "Recover Now" when a change was interrupted. The last
   message lists the backups.
   sub --recover finishes or undoes an interrupted fix, undo, restore or regeneration and
@@ -273,7 +318,9 @@ AUTO SUBTITLES (OPTIONAL)
   applies. Cues made only of tags such as [BLANK_AUDIO], [ Silence ] or *music* are
   removed; descriptions in parentheses stay. A cue of 5 words or fewer that lasts 20
   seconds or more is removed, unless it is in parentheses or repeats one syllable (Oh, oh,
-  oh); in scripts without spaces, 3 characters count as one word. Loops are then shortened
+  oh); two words with 15 seconds or more between them are removed even then. It also stays
+  when it is spoken in the last 5 seconds of its cue and the next cue is spoken within 2
+  seconds after it. In scripts without spaces, 3 characters count as one word. Loops are then shortened
   (see LOOPS). The rules apply to the original and the translated track. Cues that only
   repeat one syllable, except the vocal lines the 60% rule leaves out, and the third and
   later copies in a row of a short line can stay in a saved track but count as non-speech: a
@@ -320,14 +367,16 @@ AUTO SUBTITLES (OPTIONAL)
   deleted and an empty marker .thumbnails\<hash>.orig.skip is written. This includes
   <hash>.id.vtt or <hash>.en.vtt files you made yourself. Later runs skip the video, also
   with another model or language. sub --force transcribes it again and removes the marker
-  if the new track is kept; to retry one video, delete its marker. A failed or stopped
+  if the new track is kept; to retry one video, delete its marker. A marker with the text
+  "no language" comes from the language check and only stops runs that would have to
+  detect the language (see LANGUAGE DETECTION). A failed or stopped
   run writes no marker. Deleting an .orig.vtt file creates no marker: the next run
   transcribes that video again.
   When only a translated track is discarded, the original stays and the marker
   .thumbnails\<hash>.<code>.skip (for example .en.skip) keeps later runs from translating
   it again. --force, deleting that file or a rebuilt original track removes it.
-  Cleanup: scan and restore delete temporary audio left by a stopped sub run, and .vtt
-  and .skip files whose video is no longer in the collection (also ones you made), but
+  Cleanup: scan and restore delete temporary audio left by a stopped sub run, and .vtt,
+  .skip and .partial files whose video is no longer in the collection (also ones you made), but
   only when every folder could be read and at least one video was found. Moving a folder
   out of the collection, or renaming or moving a video that is not disguised, removes its
   subtitles at the next scan; copy them first if you need them.
@@ -388,7 +437,9 @@ AUTO SUBTITLES (OPTIONAL)
   nothing itself.
 
 PHONE SERVER
-  Starting the server also opens the catalog in the browser on the PC.
+  Starting the server also opens the catalog in the browser on the PC. The port is taken
+  before Windows asks about the firewall, so a port that another program uses is reported
+  without that question. Stop Server also works while the question is open.
   The address has the form http://<PC address>:8080/<token>/. The token is 4 random
   lowercase letters saved in .thumbnails\options.json and reused on every start, so
   bookmarks keep working. Requests without the token get 404. Anyone who has the full
@@ -398,6 +449,10 @@ PHONE SERVER
   Watch positions and page settings are saved in the browser per address. When the PC
   gets a different IP address from the router, the phone starts with an empty history.
   Reserve a fixed IP for the PC in the router (DHCP reservation) to avoid this.
+  The phone keeps the page, pictures and subtitles and asks each time whether they changed;
+  only changed ones are sent again. Videos are always sent. The server handles up to 64
+  connections at the same time; more have to wait. A request that has not arrived completely
+  after 30 seconds is closed.
 
 CATALOG PAGE
   The ID / EN buttons in the top bar switch the page language. The choice is saved in
@@ -406,6 +461,7 @@ CATALOG PAGE
   Up to three matching lines per video are shown with time and language; click one to
   play from there. It also works in a page opened directly as a file. A phrase that runs
   over two cues is not found. After editing a .vtt file by hand run Scan once.
+  "Show" next to "Keyboard shortcuts" in the gear menu of the player lists its keys.
 
 SUPPORTED BROWSERS
   PC      Edge, Chrome, Firefox. Open localreel-active.html directly or through the
@@ -429,9 +485,9 @@ DISGUISE OPTIONS
 
 UPDATES
   At every start LocalReel asks GitHub once, in the background, whether a newer
-  version exists. Nothing is shown when the PC is offline. The text at the top right
-  shows the version and "Check for updates"; click it to check again. When a newer
-  version exists it reads "Version X.Y.Z is available" and "Update". Click it, then:
+  version exists. Nothing is shown when the PC is offline. The top right of the window
+  shows the version and the button "Check for updates". When a newer
+  version exists it shows "Version X.Y.Z is available" and "Update". Press that, then:
     Update             Downloads the new localreel.exe and localreel.html, checks them
                        against SHA256SUMS.txt of the release, replaces the two files and
                        restarts LocalReel.
@@ -446,14 +502,14 @@ UPDATES
   Whisper: at start LocalReel also reads the version of whisper-cli and compares it with
   the newest whisper.cpp release. It asks GitHub at most once in 24 hours, or once an
   hour after a failed check. When a newer release exists, the Auto Subtitles page shows
-  "Whisper X.Y.Z is available"; click it to open the release page or to skip that
+  "Whisper X.Y.Z is available"; press "Details" to open the release page or to skip that
   version. "Check for updates" and localreel sub --check-updates ask at once and print
   the full result. A failed check never means that Whisper is up to date.
   The button to the left of Run on the Auto Subtitles page says "Check Whisper", or "View
   Whisper Update" once a check has found a newer release. "Check Whisper" asks at once and
   prints the full result in the log; "View Whisper Update" opens the release page in the
   browser. The button is disabled while a check or a job of
-  "Regenerate..." runs.
+  "Regenerate" runs.
   LocalReel never downloads or replaces Whisper or a model because of this check. The
   version is the one that the loaded whisper.dll reports; "Unknown" means that
   whisper-cli gave no version number.
@@ -469,6 +525,8 @@ FILES CREATED BY THE PROGRAM
                                undo\ (saved track per video for sub --undo),
                                regen\ (subtitle backups for sub --restore-regen),
                                *.vtt subtitles and *.skip markers from Auto Subtitles,
+                               *.partial (unfinished translations through Ollama),
+                               sprite_failures.json (videos without a preview),
                                subtitles.js (subtitle text for the search),
                                languages.json (pinned languages),
                                profiles.json (saved sub options),
@@ -479,13 +537,25 @@ FILES CREATED BY THE PROGRAM
                                sub --setup
   subtitles-export\            Subtitle files written by sub --export
   localreel-active.html        The catalog opened in the browser
+  localreel-active-*.html      An older catalog page, saved when names are unknown
   localreel.exe.old,           The previous version after an update, removed
   localreel.html.old           at the next start
 
 IMPORTANT
-  - The original names of disguised files and folders are recorded only in
+  - The original names of disguised files and folders are recorded in
     .thumbnails\manifest.json. Always include the .thumbnails folder when moving or copying
     the collection. If in doubt, run Restore Original Names before moving.
+  - Scan also attaches a note with the original name to every disguised file and folder (an
+    NTFS alternate data stream; contents and file times stay the same). When manifest.json is
+    missing, Scan and Restore read the names back from these notes. This is a second copy,
+    not a backup: the notes are lost when the files are copied to FAT32 or exFAT (most USB
+    sticks and memory cards) or to cloud storage. They are not protection either: anyone
+    with access to the files can read them.
+  - When manifest.json is missing or empty and a disguised file has no note, Scan and Restore
+    stop without changing anything and say what to do. When only some names are unknown, they
+    go on, show the number, and first save the old catalog page as
+    localreel-active-<date>-<time>.html, because it may still show those names. The sub
+    commands that write the catalog page check this in the same way before they start.
   - A name is removed from manifest.json only after Restore Original Names has put it back.
     Names of files that are not found stay, with a warning. When a folder cannot be read,
     nothing is disguised or restored and manifest.json stays unchanged. If manifest.json is
@@ -546,7 +616,9 @@ PEMAKAIAN DI WINDOWS
   - Scan & Open Catalog        Menyamarkan file sesuai opsi yang dicentang (lihat OPSI
                                PENYAMARAN), membuat pratinjau, menyusun katalog, lalu
                                membuka browser. "Select all" mencentang semua opsi,
-                               "Default" kembali ke .webm dan Artist-main.
+                               "Default" kembali ke .webm dan Artist-main. "Preview" hanya
+                               menampilkan nama barunya dan tidak mengubah apa pun (lihat
+                               SCAN di bawah).
   - Run Local Phone Server     Membuka katalog dari HP di Wi-Fi yang sama. Alamat untuk HP
                                tampil di kotak output. Tekan Stop Server untuk berhenti.
                                Saat pertama dipakai, Windows meminta izin admin untuk aturan
@@ -555,23 +627,58 @@ PEMAKAIAN DI WINDOWS
   - Restore Original Names     Mengembalikan nama asli semua file dan folder yang disamarkan.
   - Auto Subtitles             Opsional. Membuat subtitle untuk semua video (lihat SUBTITLE
                                OTOMATIS). Pilih salah satu model Whisper yang sanggup
-                               dijalankan PC ini. Bila whisper-cli atau model itu belum
-                               ada, tombol menjadi Setup dan mengunduhnya setelah
-                               konfirmasi. PC yang tidak lolos mendapat Unavailable;
-                               alasannya ditampilkan.
+                               dijalankan PC ini. Kotak di atas menunjukkan apakah Whisper
+                               siap. Bila whisper-cli atau model itu belum ada, tombol
+                               Setup di kotak itu mengunduhnya setelah konfirmasi, dan
+                               Run mati sampai selesai. Bila PC tidak lolos, kotak itu
+                               menampilkan alasannya.
   - Fix Subtitle Part          Mentranskripsi ulang paling lama 30 detik dari satu video
                                (lihat MEMPERBAIKI SATU BAGIAN). Pilih video, ketik waktu
                                mulai dan selesai seperti di pemutar (02:35 dan 02:55),
                                tekan Fix This Part.
+  - Components                 Menampilkan versi terpasang whisper.cpp, modelnya, pustaka
+                               CUDA, FFmpeg, dan Ollama (lihat KOMPONEN).
+  Keyboard: Tab dan Shift+Tab berpindah di antara tombol dan isian, dan bingkai menandai yang
+  sedang dipilih. Enter atau Spasi memakainya; di daftar aksi keduanya menekan Run. Tombol
+  panah memilih aksi, model, atau bahasa terjemahan.
   Dari Command Prompt:
     localreel.exe scan
     localreel.exe scan --disguise webm,mp4,folders,artist
+    localreel.exe scan --dry-run
+    localreel.exe scan --jobs 1
     localreel.exe serve --port 8080
     localreel.exe restore
     localreel.exe sub --check
     localreel.exe sub --setup
     localreel.exe sub --translate en
   Jika muncul peringatan "Windows protected your PC", pilih "More info" lalu "Run anyway".
+
+SCAN
+  MELIHAT DULU: scan --dry-run [--disguise DAFTAR], atau "Preview" di kiri Run, menampilkan
+  semua file dan folder yang akan diganti namanya oleh scan (nama lama -> nama baru) beserta
+  jumlahnya. Tidak ada yang ditulis dan browser tidak dibuka.
+  PRATINJAU: scan membuat pratinjau dua video sekaligus; --jobs 1 membuatnya satu per satu.
+  Kemajuan disimpan setiap 5 pratinjau, jadi scan yang dihentikan dilanjutkan dari sekitar
+  situ. Bila FFmpeg tidak menghasilkan pratinjau sebuah video dalam 3 kali scan, scan
+  berikutnya melewati video itu sampai video atau FFmpeg-nya berubah, dan menampilkan jumlah
+  yang dilewati.
+  HALAMAN TERKUNCI: scan dan restore lebih dulu memeriksa apakah localreel-active.html bisa
+  diganti. Bila program lain menguncinya, atau file itu hanya-baca, keduanya berhenti sebelum
+  ada file yang berganti nama.
+  SCAN PERTAMA: nama asli disimpan pada file samaran (lihat PENTING), juga untuk file yang
+  disamarkan versi lama. Ini hanya sekali. Pada uji dengan 3.000 file, seluruh scan pertama
+  memakan sekitar 5 detik di SSD dan 102 detik di hard disk. Mulai 250 file dan folder, baris
+  [PROGRESS] menunjukkan kemajuannya.
+
+KOMPONEN
+  localreel components [--latest]
+  Menampilkan apa yang dipakai LocalReel di PC ini, beserta versi terpasang dan halaman
+  rilisnya: whisper.cpp, model Whisper, pustaka CUDA, FFmpeg dengan ffprobe, dan Ollama
+  (opsional). "Check latest versions", atau --latest, menanyakan rilis terbaru whisper.cpp,
+  FFmpeg, dan Ollama ke GitHub, hanya saat ditekan. Tidak ada yang dipasang dari sini.
+  Setup selalu memakai whisper.cpp b5907 yang dikunci dan memeriksa setiap unduhan dengan
+  SHA-256; versi yang lebih baru belum diuji dengan LocalReel. Tanpa internet, halaman ini
+  memberi tahu dan fitur lain tetap jalan.
 
 SUBTITLE OTOMATIS (OPSIONAL)
   localreel sub [--model MODEL] [--lang auto|KODE] [--translate KODE]
@@ -609,10 +716,10 @@ SUBTITLE OTOMATIS (OPSIONAL)
   mode CPU yang berlaku, juga di PC dengan GPU NVIDIA. PC lain mendapat pesan "Hardware
   does not meet minimum requirements for auto-subtitles" dan tidak ada proses atau
   unduhan. Whisper dan Ollama tidak dibundel.
-  Bila nvidia-smi tidak bisa dijalankan, berakhir dengan error, atau tidak melaporkan
-  ukuran VRAM yang valid, sub menampilkan alasannya dan tidak memakai GPU. Bila
-  nvidia-smi tidak ada di PATH, yang wajar di PC tanpa GPU NVIDIA, sub tidak memberi
-  peringatan dan tidak memakai GPU; sub --check lalu menampilkan
+  Bila nvidia-smi tidak bisa dijalankan, berakhir dengan error, tidak menjawab dalam 10
+  detik, atau tidak melaporkan ukuran VRAM yang valid, sub menampilkan alasannya dan tidak
+  memakai GPU. Bila nvidia-smi tidak ada di PATH, yang wajar di PC tanpa GPU NVIDIA, sub
+  tidak memberi peringatan dan tidak memakai GPU; sub --check lalu menampilkan
   "not detected (nvidia-smi not found on PATH)".
   PC dengan beberapa GPU NVIDIA belum diuji. sub hanya membaca GPU dengan total VRAM
   terbesar dan tidak memberi tahu whisper-cli GPU mana yang dipakai. whisper-cli bisa
@@ -676,8 +783,11 @@ SUBTITLE OTOMATIS (OPSIONAL)
   memperbaruinya.
   Di mode GPU, sampai 16 video (64 MiB WAV, sekitar 35 menit audio) memakai satu proses
   whisper-cli, jadi model hanya dimuat sekali. Di mode CPU tiap video punya proses
-  sendiri. Subtitle satu batch disimpan setelah seluruh batch selesai: Stop menghilangkan
-  batch yang sedang berjalan. Bila batch gagal, videonya diproses satu per satu.
+  sendiri. Subtitle sebuah video disimpan begitu hasil video berikutnya di batch itu sudah
+  ada, dan yang terakhir di akhir batch. Setelah Stop, run berikutnya hanya mengulang video
+  yang belum tersimpan. Dengan --force, untuk video yang sudah punya file subtitle, dan bila
+  tidak ada sampel yang berisi ucapan, subtitle disimpan setelah seluruh batch selesai. Bila
+  batch gagal, hasil yang sudah tersimpan tetap ada dan video lainnya diproses satu per satu.
   VRAM bebas diperiksa sebelum run; bila kurang, muncul peringatan dan run tetap dimulai.
   Bila memori GPU habis, sub bertanya sekali apakah lanjut dengan large-v3-turbo (medium
   untuk --translate en), jika model itu butuh VRAM lebih sedikit dan sudah diunduh.
@@ -689,7 +799,13 @@ SUBTITLE OTOMATIS (OPSIONAL)
   bahasa tetap. Deteksi masih bisa salah pada video yang sedikit ucapannya. GUI tidak punya
   --force, tetapi Redo video membuat ulang satu video. Setiap kali track asli dibuat
   ulang, terjemahan lama video itu dihapus dan hanya bahasa yang dipilih pada run itu
-  yang dibuat lagi.
+  yang dibuat lagi. Terjemahan lama ke bahasa itu tetap ada sampai Ollama menyelesaikan yang
+  baru.
+  Bila Ollama gagal di satu baris, sub mencoba baris itu lagi setelah 1 dan setelah 4 detik,
+  kecuali Ollama menolak permintaannya atau tidak menjawab selama 10 menit. Bila tetap gagal,
+  video dicatat gagal dan baris yang sudah diterjemahkan disimpan di
+  .thumbnails\<hash>.<kode>.partial. Run berikutnya dengan model Ollama yang sama melanjutkan
+  dari situ.
   DETEKSI BAHASA: dengan Auto-detect, sub mengambil 3 sampai 5 sampel paling lama 30
   detik (1 atau 2 untuk video di bawah 3 menit) dari bagian yang terdengar seperti
   ucapan, dan satu sampel lagi dari bagian yang tidak berisi ucapan atau bahasanya tidak
@@ -698,7 +814,9 @@ SUBTITLE OTOMATIS (OPSIONAL)
   dihitung sebagai tidak jelas. Bila tidak ada bahasa yang melebihi 60%, video dicatat
   gagal dan subtitle yang tersimpan tidak diubah: pilih bahasanya dengan --lang, atau
   untuk satu video dengan sub --redo <hash> --lang KODE. Bila tidak ada sampel yang
-  berisi ucapan, Whisper menentukan dari 30 detik pertama.
+  berisi ucapan, bahasa tidak ditebak dan subtitle tidak dibuat. Log menyebut video itu
+  dan meminta bahasanya. Run berikutnya dengan Auto-detect melewatinya; run dengan bahasa
+  yang dipilih atau ditetapkan tetap memprosesnya. Subtitle yang tersimpan tidak diubah.
   BAHASA PER VIDEO: log menampilkan bahasa tiap track baru sebagai (detected) hasil
   deteksi, (from --lang), atau (pinned) bahasa tetap. sub --languages menampilkannya untuk
   semua video, dan GUI menampilkannya untuk video yang dipilih di Fix Subtitle Part. Track
@@ -741,12 +859,12 @@ SUBTITLE OTOMATIS (OPSIONAL)
   mempertahankan ukuran dan waktunya bisa tidak terlihat. Bila model atau Whisper berubah
   selama run, run berhenti; bila video atau subtitlenya berubah, video itu dilewati atau
   gagal dan filenya tetap. Kode keluarnya 1.
-  Di GUI, "Regenerate..." di sebelah bahasa sumber pada halaman Auto Subtitles melakukan
+  Di GUI, "Regenerate" di sebelah bahasa sumber pada halaman Auto Subtitles melakukan
   hal yang sama dengan model dan bahasa yang dipilih di sana. Program menghitung dulu
   tanpa mengubah apa pun, lalu bertanya; Cancel adalah pilihan bawaan. "Include Legacy..."
   dan "Only Outdated..." menghitung ulang untuk cakupan lain. "Make Again" menjalankan
   persis yang ditampilkan. Bila ada yang berubah di antaranya, tidak ada yang dikerjakan;
-  tekan "Regenerate..." untuk memindai ulang. "Stop" menunggu sampai Whisper benar-benar
+  tekan "Regenerate" untuk memindai ulang. "Stop" menunggu sampai Whisper benar-benar
   berhenti dan menawarkan "Recover Now" bila ada perubahan yang terputus. Pesan terakhir
   mencantumkan backup.
   sub --recover menyelesaikan atau membatalkan fix, undo, restore, atau regenerasi yang
@@ -784,7 +902,9 @@ SUBTITLE OTOMATIS (OPSIONAL)
   [BLANK_AUDIO], [ Silence ] atau *music* dibuang; keterangan dalam tanda kurung (...)
   tetap disimpan. Cue berisi 5 kata atau kurang yang berdurasi 20 detik atau lebih
   dibuang, kecuali isinya dalam tanda kurung atau mengulang satu suku kata (Oh, oh, oh);
-  pada aksara tanpa spasi, 3 karakter dihitung satu kata. Loop lalu dipendekkan (lihat
+  dua kata yang berjarak 15 detik atau lebih tetap dibuang. Cue pendek juga disimpan bila
+  diucapkan di 5 detik terakhir cue-nya dan ucapan cue berikutnya menyusul dalam 2 detik.
+  Pada aksara tanpa spasi, 3 karakter dihitung satu kata. Loop lalu dipendekkan (lihat
   LOOP). Aturan ini berlaku untuk track asli maupun terjemahan. Cue yang hanya mengulang
   satu suku kata, kecuali baris vokal yang dikecualikan dari aturan 60%, serta salinan
   ketiga dan seterusnya dari baris pendek yang berulang berturut-turut bisa tetap disimpan
@@ -836,7 +956,9 @@ SUBTITLE OTOMATIS (OPSIONAL)
   kosong .thumbnails\<hash>.orig.skip dibuat. File <hash>.id.vtt atau <hash>.en.vtt
   buatan Anda sendiri ikut terhapus. Run berikutnya melewati video itu, juga dengan model
   atau bahasa lain. sub --force mentranskripsi ulang dan menghapus penanda bila track
-  barunya disimpan; untuk mengulang satu video, hapus file penandanya. Run yang gagal atau
+  barunya disimpan; untuk mengulang satu video, hapus file penandanya. Penanda berisi teks
+  "no language" berasal dari pemeriksaan bahasa dan hanya menghentikan run yang harus
+  mendeteksi bahasa (lihat DETEKSI BAHASA). Run yang gagal atau
   dihentikan tidak membuat penanda. Menghapus file .orig.vtt juga tidak membuat penanda:
   run berikutnya mentranskripsi video itu lagi.
   Bila hanya track terjemahan yang dibuang, track asli tetap ada dan penanda
@@ -844,7 +966,7 @@ SUBTITLE OTOMATIS (OPSIONAL)
   menerjemahkannya lagi. --force, menghapus file itu, atau track asli yang dibuat ulang
   menghapus penandanya.
   Pembersihan: scan dan restore menghapus audio sementara sisa run sub yang dihentikan,
-  serta file .vtt dan .skip yang videonya sudah tidak ada di koleksi (juga buatan Anda
+  serta file .vtt, .skip, dan .partial yang videonya sudah tidak ada di koleksi (juga buatan Anda
   sendiri), hanya bila semua folder terbaca dan minimal satu video ditemukan. Memindahkan
   folder keluar dari koleksi, atau mengganti nama atau memindahkan video yang tidak
   disamarkan, membuat subtitle-nya terhapus pada scan berikutnya; salin dulu bila masih
@@ -908,7 +1030,9 @@ SUBTITLE OTOMATIS (OPSIONAL)
   Halaman ini sendiri tidak menjalankan apa pun.
 
 SERVER HP
-  Menjalankan server juga membuka katalog di browser PC.
+  Menjalankan server juga membuka katalog di browser PC. Port dipakai lebih dulu sebelum
+  Windows bertanya soal firewall, jadi port yang sedang dipakai program lain dilaporkan tanpa
+  pertanyaan itu. Stop Server juga berfungsi selama pertanyaan itu terbuka.
   Alamatnya berbentuk http://<alamat PC>:8080/<token>/. Token adalah 4 huruf kecil acak
   yang disimpan di .thumbnails\options.json dan dipakai lagi setiap server dijalankan,
   jadi bookmark tetap berlaku. Permintaan tanpa token mendapat 404. Siapa pun yang
@@ -919,6 +1043,10 @@ SERVER HP
   Posisi tonton dan pengaturan halaman disimpan browser per alamat. Bila PC mendapat
   alamat IP lain dari router, riwayat di HP mulai kosong. Atur IP tetap untuk PC di
   router (reservasi DHCP) agar hal ini tidak terjadi.
+  HP menyimpan halaman, gambar, dan subtitle, lalu setiap kali bertanya apakah ada yang
+  berubah; hanya yang berubah dikirim lagi. Video selalu dikirim. Server melayani paling
+  banyak 64 koneksi sekaligus; selebihnya menunggu. Permintaan yang belum lengkap setelah 30
+  detik diputus.
 
 HALAMAN KATALOG
   Tombol ID / EN di bilah atas mengganti bahasa halaman. Pilihan disimpan di browser;
@@ -928,6 +1056,7 @@ HALAMAN KATALOG
   bahasanya; klik untuk memutar dari situ. Berfungsi juga di halaman yang dibuka langsung
   sebagai file. Frasa yang terbagi di dua cue tidak ditemukan. Setelah mengubah file .vtt
   dengan tangan, jalankan Scan sekali.
+  "Lihat" di samping "Pintasan keyboard" pada menu roda gigi pemutar menampilkan tombolnya.
 
 BROWSER YANG DIDUKUNG
   PC      Edge, Chrome, Firefox. Buka localreel-active.html langsung atau lewat
@@ -952,8 +1081,8 @@ OPSI PENYAMARAN
 PEMBARUAN
   Setiap kali dibuka, LocalReel bertanya sekali ke GitHub di latar belakang
   apakah ada versi baru. Bila PC sedang offline, tidak ada yang ditampilkan. Teks di
-  kanan atas menampilkan versi dan "Check for updates"; klik untuk mengecek lagi. Bila
-  ada versi baru, teksnya menjadi "Version X.Y.Z is available" dan "Update". Klik, lalu:
+  kanan atas menampilkan versi dan tombol "Check for updates" untuk mengecek lagi. Bila
+  ada versi baru, tampil "Version X.Y.Z is available" dan tombol "Update". Tekan, lalu:
     Update             Mengunduh localreel.exe dan localreel.html baru, mencocokkannya
                        dengan SHA256SUMS.txt rilis, mengganti kedua file, lalu membuka
                        ulang LocalReel.
@@ -969,7 +1098,7 @@ PEMBARUAN
   Whisper: saat dibuka, LocalReel juga membaca versi whisper-cli dan membandingkannya
   dengan rilis whisper.cpp terbaru. GitHub ditanya paling sering sekali dalam 24 jam, atau
   sekali per jam sesudah pengecekan gagal. Bila ada rilis baru, halaman Auto Subtitles
-  menampilkan "Whisper X.Y.Z is available"; klik untuk membuka halaman rilis atau melewati
+  menampilkan "Whisper X.Y.Z is available"; "Details" untuk membuka halaman rilis atau melewati
   versi itu. "Check for updates" dan localreel sub --check-updates langsung bertanya dan
   menampilkan hasil lengkap. Pengecekan yang gagal tidak pernah berarti Whisper sudah
   terbaru.
@@ -977,7 +1106,7 @@ PEMBARUAN
   Whisper Update" setelah pengecekan menemukan rilis baru. "Check Whisper" langsung bertanya
   dan menampilkan hasil lengkap di log; "View Whisper Update" membuka halaman rilis di
   browser. Tombol ini nonaktif selama pengecekan atau pekerjaan
-  "Regenerate..." berjalan.
+  "Regenerate" berjalan.
   LocalReel tidak pernah mengunduh atau mengganti Whisper maupun model karena pengecekan
   ini. Versi yang tampil adalah versi yang dilaporkan whisper.dll yang dimuat; "Unknown"
   berarti whisper-cli tidak memberi nomor versi.
@@ -993,6 +1122,8 @@ FILE YANG DIBUAT PROGRAM
                                undo\ (track simpanan per video untuk sub --undo),
                                regen\ (backup subtitle untuk sub --restore-regen),
                                subtitle *.vtt dan penanda *.skip dari Auto Subtitles,
+                               *.partial (terjemahan Ollama yang belum selesai),
+                               sprite_failures.json (video yang gagal dibuat pratinjaunya),
                                subtitles.js (teks subtitle untuk pencarian),
                                languages.json (bahasa tetap),
                                profiles.json (opsi sub yang disimpan),
@@ -1003,13 +1134,26 @@ FILE YANG DIBUAT PROGRAM
                                sub --setup
   subtitles-export\            File subtitle dari sub --export
   localreel-active.html        Katalog yang dibuka di browser
+  localreel-active-*.html      Halaman katalog lama, disimpan bila ada nama yang tidak diketahui
   localreel.exe.old,           Versi sebelumnya setelah pembaruan, dihapus saat
   localreel.html.old           program dibuka berikutnya
 
 PENTING
-  - Nama asli file dan folder yang disamarkan hanya tercatat di .thumbnails\manifest.json.
+  - Nama asli file dan folder yang disamarkan tercatat di .thumbnails\manifest.json.
     Saat memindah atau menyalin koleksi, selalu ikutkan folder .thumbnails. Bila ragu,
     jalankan Restore Original Names dulu sebelum memindah.
+  - Scan juga menempelkan catatan berisi nama asli pada setiap file dan folder samaran
+    (alternate data stream NTFS; isi dan waktu file tetap sama). Bila manifest.json hilang,
+    Scan dan Restore membaca kembali nama asli dari catatan ini. Ini salinan kedua, bukan
+    backup: catatan hilang bila file disalin ke FAT32 atau exFAT (kebanyakan flashdisk dan
+    kartu memori) atau ke cloud. Catatan ini juga bukan pengaman: siapa pun yang bisa
+    membuka file bisa membacanya.
+  - Bila manifest.json hilang atau kosong dan ada file samaran tanpa catatan, Scan dan
+    Restore berhenti tanpa mengubah apa pun dan menjelaskan apa yang harus dilakukan. Bila
+    hanya sebagian nama yang tidak diketahui, keduanya tetap berjalan, menampilkan
+    jumlahnya, dan lebih dulu menyimpan halaman katalog lama sebagai
+    localreel-active-<tanggal>-<jam>.html, karena nama itu mungkin masih tercantum di sana.
+    Perintah sub yang menulis halaman katalog memeriksa hal yang sama sebelum mulai.
   - Nama baru dihapus dari manifest.json setelah Restore Original Names memulihkannya. Nama
     file yang tidak ditemukan tetap disimpan, dengan peringatan. Bila ada folder yang tidak
     terbaca, tidak ada yang disamarkan atau dipulihkan dan manifest.json tidak diubah. Bila

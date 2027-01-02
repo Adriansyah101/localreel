@@ -290,7 +290,8 @@ void write_atomic(const fs::path& p, const std::string& data) {
     ok = false;
     ec = os::last_error();
   }
-  if (ok) fs::rename(part, p, ec);
+  int wait = FILE_WAIT_MS;
+  if (ok) ec = os::move_file(part, p, true, wait);
   if (ok && !ec) return;
   std::error_code ec2;
   fs::remove(part, ec2);

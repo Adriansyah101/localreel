@@ -85,7 +85,7 @@ void put_files(Manifest& m, const Json& obj) {
     if (fe.origExt.empty()) fe.origExt = ext_lower(fe.origName);
     if (fe.mime.compare(0, 6, "image/") == 0 && in_artist_tree(fe.origRelPath)) {
       m.artistFiles[key] = ArtistEntry{fe.origName, fe.origExt, fe.origRelPath, fe.mime};
-      m.migrated = true;
+      m.changed = true;
       continue;
     }
     m.files[key] = std::move(fe);
@@ -137,6 +137,93 @@ void warn_missing(const Manifest& m) {
          " folders in manifest.json were not found; their original names are kept.");
 }
 
+struct Note {
+  std::string name, rel, mime;
+};
+
+// A note comes with the file, so it can be from anybody: it counts only when it explains the disguised name it is on.
+bool note_valid(const Note& n, const std::string& disguised, bool isFile) {
+  if (base_rel(n.rel) != n.name || u8s(u8p(n.rel)) != n.rel) return false;
+  for (std::size_t start = 0;;) {
+    std::size_t slash = n.rel.find('/', start);
+    std::string seg = n.rel.substr(start, slash == std::string::npos ? slash : slash - start);
+    if (!valid_name(seg) || seg.back() == '.' || seg.back() == ' ') return false;
+    if (std::any_of(seg.begin(), seg.end(), [](char c) { return static_cast<unsigned char>(c) < 0x20; })) return false;
+    if (slash == std::string::npos) break;
+    start = slash + 1;
+  }
+  if (!isFile) return disguised == sha256_hex16("dir:" + n.rel);
+  const MediaType* mt = media_type(ext_lower(n.name));
+  return mt && n.mime == mt->mime && (mt->opt != D_ARTIST || in_artist_tree(n.rel)) && disguised == sha256_hex16(n.rel) + STEALTH_EXT;
+}
+
+bool read_valid_note(const fs::path& root, const std::string& rel, bool isFile, Note& n) {
+  Json j;
+  if (!json_parse(os::read_note(root / u8p(rel)), j)) return false;
+  n = {j.str("origName"), j.str("origRelPath"), j.str("mime")};
+  return note_valid(n, base_rel(rel), isFile);
+}
+
+// A hard disk needs about 30 ms for a new note, so this is a line every 8 seconds there.
+constexpr std::size_t NOTES_PER_LINE = 250;
+
+// Puts the notes on files and folders. Failures are counted, because one warning per run is enough.
+struct NoteWriter {
+  fs::path root;
+  bool supported = os::notes_supported(root);
+  std::size_t wanted = 0, failed = 0, total = 0, done = 0, written = 0;
+  std::string firstProblem;
+
+  // Starts the count for `n` files and folders. Nothing is printed while every note is there already.
+  void expect(std::size_t n) {
+    total = n;
+    done = written = 0;
+  }
+  void before_write() {
+    if (written || total < NOTES_PER_LINE) return;
+    std::printf("[INFO] Saving the original names with %zu files and folders. This is done once and can take minutes on a hard disk.\n", total);
+    std::fflush(stdout);
+  }
+  void after_write() {
+    if (++written % NOTES_PER_LINE) return;
+    std::printf("[PROGRESS] Original names saved: %zu of %zu (%zu%%)\n", done, total, done * 100 / total);
+    std::fflush(stdout);
+  }
+
+  void put(const std::string& rel, const std::string& disguised, const Note& n, bool isFile) {
+    done++;
+    if (!note_valid(n, disguised, isFile)) return;
+    wanted++;
+    if (!supported) return;
+    std::string text = "{\"origName\":";
+    json_str(text, n.name);
+    text += ",\"origRelPath\":";
+    json_str(text, n.rel);
+    if (isFile) {
+      text += ",\"mime\":";
+      json_str(text, n.mime);
+    }
+    text += "}";
+    fs::path p = root / u8p(rel);
+    // The name says what its note must be, so a note of this size is the right one. Reading it instead would make the virus
+    // scanner check every file whose note is new.
+    if (os::note_size(p) == text.size()) return;
+    before_write();
+    std::error_code ec = os::write_note(p, text);
+    after_write();
+    if (!ec) return;
+    if (!failed++) firstProblem = rel + ": " + ec.message();
+  }
+
+  void report() const {
+    if (wanted && !supported)
+      warn("This drive cannot keep a second copy of the original names with the files (only NTFS can). They are only in .thumbnails/manifest.json.");
+    else if (failed)
+      warn("The second copy of the original name could not be saved with " + std::to_string(failed) +
+           " files or folders; those names are only in .thumbnails/manifest.json. First: " + firstProblem);
+  }
+};
+
 bool os_folder(const std::string& rel) {
   std::string top = rel.substr(0, rel.find('/'));
   return ieq(top, "System Volume Information") || ieq(top, "$RECYCLE.BIN") || top == "lost+found";
@@ -144,11 +231,15 @@ bool os_folder(const std::string& rel) {
 
 }
 
-Tree collect_tree(const fs::path& root) {
+Tree collect_tree(const fs::path& root, const std::atomic<bool>* stop) {
   Tree t;
   std::error_code ec;
   fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
   for (; !ec && it != end; it.increment(ec)) {
+    if (stop && *stop) {
+      t.complete = false;
+      return t;
+    }
     const fs::directory_entry& e = *it;
     std::string name = u8s(e.path().filename());
     std::string rel = u8s(e.path().lexically_relative(root));
@@ -203,7 +294,7 @@ Manifest read_manifest(const fs::path& root) {
     if (isObj(artistFiles)) put_artist_files(m, *artistFiles);
   } else if (!j.o.empty()) {
     put_files(m, j);
-    m.migrated = true;
+    m.changed = true;
     std::printf("[INFO] Old-format manifest.json (%zu files) migrated to the folders/files format.\n", m.files.size());
   }
   return m;
@@ -268,6 +359,110 @@ bool sync_manifest(const Tree& t, Manifest& m) {
   return a || b || c;
 }
 
+namespace {
+
+// Adds disguised files and folders that manifest.json does not know from the notes they carry. Returns the files whose name stays unknown.
+std::vector<std::string> recover_names(const fs::path& root, const Tree& t, Manifest& m) {
+  std::vector<std::string> unknown;
+  std::size_t files = 0, folders = 0;
+  for (const auto& rel : t.files) {
+    std::string name = base_rel(rel), hash = name.substr(0, 16);
+    if (!is_hex16(hash) || name.substr(16) != STEALTH_EXT || m.files.count(rel) || m.artistFiles.count(rel)) continue;
+    Note n;
+    if (!read_valid_note(root, rel, true, n)) {
+      unknown.push_back(rel);
+      continue;
+    }
+    std::string ext = ext_lower(n.name), folder = base_rel(parent_rel(n.rel));
+    if (media_type(ext)->opt == D_ARTIST) m.artistFiles[rel] = ArtistEntry{n.name, ext, n.rel, n.mime};
+    else m.files[rel] = FileEntry{n.name, ext, folder.empty() ? u8s(root.filename()) : folder, n.rel, n.mime, hash};
+    files++;
+  }
+
+  std::map<std::string, Note> lost;
+  for (const auto& d : t.dirs)
+    if (is_hex16(base_rel(d)) && !m.folders.count(d)) lost[d];
+  if (!lost.empty()) {
+    // A folder can lose its note when it is copied. The original path of a file below it still tells its name.
+    auto learn = [&](const auto& entries) {
+      for (const auto& [key, e] : entries) {
+        std::string d = parent_rel(key), orig = parent_rel(e.origRelPath);
+        for (; !d.empty() && !orig.empty(); d = parent_rel(d), orig = parent_rel(orig)) {
+          auto it = lost.find(d);
+          Note n{base_rel(orig), orig, {}};
+          if (it != lost.end() && it->second.name.empty() && note_valid(n, base_rel(d), false)) it->second = n;
+        }
+      }
+    };
+    learn(m.files);
+    learn(m.artistFiles);
+  }
+  for (const auto& [d, guess] : lost) {
+    Note n;
+    if (!read_valid_note(root, d, false, n)) n = guess;
+    if (n.name.empty()) continue;
+    m.folders[d] = FolderEntry{n.name, n.rel};
+    folders++;
+  }
+  if (files || folders) {
+    m.changed = true;
+    std::printf("[INFO] Original names that were not in manifest.json were read from the files: %zu files and %zu folders.\n", files, folders);
+  }
+  return unknown;
+}
+
+// The old page is the last place where these names can still be read, so it is not replaced without a copy.
+void keep_old_page(const fs::path& root, const std::vector<std::string>& unknown) {
+  constexpr const char* PREFIX = "localreel-active-";
+  std::error_code ec;
+  if (!fs::exists(root / OUTPUT_HTML, ec)) return;
+  std::set<std::string> names;
+  for (const std::string& rel : unknown) names.insert(rel.substr(rel.find_last_of('/') + 1));
+  std::string page = read_bytes(root / OUTPUT_HTML);
+  bool shown = false;
+  for (std::size_t at = page.find(STEALTH_EXT); !shown && at != std::string::npos; at = page.find(STEALTH_EXT, at + 1))
+    shown = at >= 16 && names.count(page.substr(at - 16, 20));
+  // Without this every later scan would leave another copy that says nothing about these files.
+  if (!shown)
+    for (const auto& e : fs::directory_iterator(root))
+      if (u8s(e.path().filename()).starts_with(PREFIX)) return;
+  std::string time = os::local_time();
+  std::erase_if(time, [](char c) { return c == '-' || c == ':'; });
+  std::replace(time.begin(), time.end(), ' ', '-');
+  std::string copy = PREFIX + time + ".html";
+  write_atomic(root / copy, page);
+  std::printf("[INFO] The previous catalog page was saved as %s.\n", copy.c_str());
+}
+
+void explain_unknown(const fs::path& root, const std::vector<std::string>& unknown, const char* command) {
+  std::error_code ec;
+  std::printf("[ERROR] %s%zu disguised files (<hash>.bin) are here, but .thumbnails/manifest.json, which holds their original names, is %s.\n"
+              "Nothing was changed.\n\n"
+              "What you can do:\n"
+              "- Put back the .thumbnails folder of this collection from a backup or the Recycle Bin, then start %s again.\n",
+              UNKNOWN_NAMES, unknown.size(), fs::exists(root / THUMB_DIR / "manifest.json", ec) ? "empty" : "missing", command);
+  if (fs::exists(root / THUMB_DIR / "manifest.json.bak", ec))
+    std::printf("- Or copy .thumbnails/manifest.json.bak to .thumbnails/manifest.json. It is the previous version of that file.\n");
+  if (fs::exists(root / OUTPUT_HTML, ec))
+    std::printf("- Keep %s. It is the last catalog and still shows the original names of its videos.\n", OUTPUT_HTML);
+  std::printf("- If LocalReel did not make these files, rename them or move them out of this folder.\n\nFirst file: %s\n", unknown.front().c_str());
+}
+
+}
+
+// Every command that writes a new catalog page asks this first. False means that it has to stop, and why has been printed.
+bool check_names(const fs::path& root, const Tree& t, Manifest& m, const char* command, bool readOnly) {
+  std::vector<std::string> unknown = recover_names(root, t, m);
+  if (unknown.empty()) return true;
+  if (m.files.empty() && m.artistFiles.empty() && m.folders.empty()) {
+    explain_unknown(root, unknown, command);
+    return false;
+  }
+  if (!readOnly) keep_old_page(root, unknown);
+  warn(UNKNOWN_NAMES + std::to_string(unknown.size()) + " disguised files are not in .thumbnails/manifest.json. They stay as they are and are not in "
+       "the catalog. First file: " + unknown.front());
+  return true;
+}
 std::string orig_rel(const Manifest& m, std::string_view rel, bool isDir) {
   return map_segments(rel, [&](const std::string& prefix, bool last) -> const std::string* {
     if (last && !isDir) return nullptr;
@@ -363,19 +558,22 @@ std::string server_token(const fs::path& root) {
   return t;
 }
 
-void disguise(const fs::path& root, Manifest& m, unsigned opts) {
-  Tree t = collect_tree(root);
-  bool changed = sync_manifest(t, m) || m.migrated;
-  if (!t.complete) {
-    warn("Disguising skipped and manifest.json left unchanged, because the folder scan is incomplete.");
-    return;
-  }
-  warn_missing(m);
-  struct Plan {
-    std::string from, to;
-    bool image;
-  };
-  std::vector<Plan> filePlans;
+namespace {
+
+struct Rename {
+  std::string from, to;
+  bool image;
+  Note note;
+};
+
+// In the order in which they are done: files first, then folders, the deepest ones first. Every path is the one at that moment.
+struct RenamePlan {
+  std::vector<Rename> files, folders;
+};
+
+// The one place that decides what a scan renames. It reads the folder and changes only m, which then describes the result.
+RenamePlan plan_disguise(const fs::path& root, const Tree& t, Manifest& m, unsigned opts) {
+  RenamePlan plan;
   std::set<std::string> mediaDirs;
   for (const auto& rel : t.files) {
     bool registered = m.files.count(rel) || m.artistFiles.count(rel);
@@ -396,7 +594,7 @@ void disguise(const fs::path& root, Manifest& m, unsigned opts) {
     }
     if (image) m.artistFiles[dest] = ArtistEntry{name, ext_lower(name), origRel, mt->mime};
     else m.files[dest] = FileEntry{name, ext_lower(name), orig_folder_label(root, m, rel), origRel, mt->mime, hash};
-    filePlans.push_back({rel, dest, image});
+    plan.files.push_back({rel, dest, image, {name, origRel, mt->mime}});
   }
   std::vector<std::string> legacy;
   for (const auto& kv : m.artistFiles)
@@ -411,13 +609,15 @@ void disguise(const fs::path& root, Manifest& m, unsigned opts) {
     auto node = m.artistFiles.extract(key);
     node.key() = dest;
     m.artistFiles.insert(std::move(node));
-    filePlans.push_back({key, dest, true});
+    const ArtistEntry& e = m.artistFiles[dest];
+    plan.files.push_back({key, dest, true, {e.origName, e.origRelPath, e.mime}});
   }
 
-  std::map<std::string, std::string> renamed;
+  std::map<std::string, std::string> renamed, origDirs;
   std::map<std::string, FolderEntry> newFolders;
   for (const auto& d : t.dirs) {
-    if (m.folders.count(d) || ieq(d.substr(0, d.find('/')), "_backup_asli")) continue;
+    // A folder that looks disguised without a known name stays as it is, so that an older manifest.json still fits it.
+    if (m.folders.count(d) || is_hex16(base_rel(d)) || ieq(d.substr(0, d.find('/')), "_backup_asli")) continue;
     std::string origD = orig_rel(m, d, true);
     bool want = in_artist_tree(origD) ? (opts & D_ARTIST) != 0 : (opts & D_FOLDERS) && mediaDirs.count(d);
     if (!want) continue;
@@ -428,6 +628,7 @@ void disguise(const fs::path& root, Manifest& m, unsigned opts) {
       continue;
     }
     renamed[d] = hex;
+    origDirs[d] = origD;
     newFolders[d] = FolderEntry{base_rel(d), origD};
   }
 
@@ -449,43 +650,95 @@ void disguise(const fs::path& root, Manifest& m, unsigned opts) {
     m.files = std::move(files);
     m.artistFiles = std::move(artistFiles);
   }
-  if (!filePlans.empty() || !renamed.empty()) changed = true;
-  if (!changed) return;
-
-  write_manifest(root, m);
-  if (filePlans.empty() && renamed.empty()) return;
-
-  std::size_t okFiles = 0, okImages = 0, okDirs = 0;
-  for (const auto& p : filePlans) {
-    std::error_code ec;
-    fs::rename(root / u8p(p.from), root / u8p(p.to), ec);
-    if (ec) warn("Disguise failed for " + p.from + ": " + ec.message());
-    else (p.image ? okImages : okFiles)++;
-  }
   std::vector<std::string> dirs;
   for (const auto& kv : renamed) dirs.push_back(kv.first);
   sort_deepest_first(dirs);
   for (const auto& d : dirs) {
-    std::error_code ec;
-    fs::rename(root / u8p(d), root / u8p(join_rel(parent_rel(d), renamed[d])), ec);
-    if (ec) warn("Folder disguise failed for " + d + ": " + ec.message());
-    else okDirs++;
+    const std::string& orig = origDirs[d];
+    plan.folders.push_back({d, join_rel(parent_rel(d), renamed[d]), false, {base_rel(orig), orig, {}}});
   }
+  return plan;
+}
+
+bool can_disguise(const Tree& t, const Manifest& m) {
+  if (!t.complete) {
+    warn("Disguising skipped and manifest.json left unchanged, because the folder scan is incomplete.");
+    return false;
+  }
+  warn_missing(m);
+  return true;
+}
+
+}
+
+void preview_disguise(const fs::path& root, const Tree& t, Manifest& m, unsigned opts) {
+  RenamePlan plan;
+  if (can_disguise(t, m)) plan = plan_disguise(root, t, m, opts);
+  for (const Rename& p : plan.files) std::printf("%s -> %s\n", p.from.c_str(), p.to.c_str());
+  for (const Rename& p : plan.folders) std::printf("%s/ -> %s/\n", p.from.c_str(), p.to.c_str());
+  std::size_t images = std::size_t(std::count_if(plan.files.begin(), plan.files.end(), [](const Rename& p) { return p.image; }));
+  std::printf("[DONE] Dry run: a scan would rename %zu media files, %zu %s images and %zu folders. Nothing was changed.\n",
+              plan.files.size() - images, images, ARTIST_DIR, plan.folders.size());
+}
+
+void disguise(const fs::path& root, const Tree& t, Manifest& m, unsigned opts) {
+  if (!can_disguise(t, m)) return;
+  // Also for what an older version disguised, and for a note that was lost when the collection was copied.
+  NoteWriter notes{root};
+  notes.expect(m.files.size() - m.missingFiles + m.artistFiles.size() + m.folders.size() - m.missingFolders);
+  for (const auto& [key, e] : m.files)
+    if (contains(t.files, key)) notes.put(key, base_rel(key), {e.origName, e.origRelPath, e.mime}, true);
+  for (const auto& [key, e] : m.artistFiles)
+    if (contains(t.files, key)) notes.put(key, base_rel(key), {e.origName, e.origRelPath, e.mime}, true);
+  for (const auto& [key, e] : m.folders)
+    if (contains(t.dirs, key)) notes.put(key, base_rel(key), {e.origName, e.origRelPath, {}}, false);
+  RenamePlan plan = plan_disguise(root, t, m, opts);
+  bool idle = plan.files.empty() && plan.folders.empty();
+  if (!idle || m.changed) write_manifest(root, m);
+  if (idle) {
+    notes.report();
+    return;
+  }
+  std::size_t okFiles = 0, okImages = 0, okDirs = 0;
+  // For all files together, so that many of them do not add up.
+  int wait = FILE_WAIT_MS;
+  notes.expect(plan.files.size() + plan.folders.size());
+  for (const Rename& p : plan.files) {
+    notes.put(p.from, base_rel(p.to), p.note, true);
+    std::error_code ec = os::move_file(root / u8p(p.from), root / u8p(p.to), false, wait);
+    if (!ec) {
+      (p.image ? okImages : okFiles)++;
+      continue;
+    }
+    os::remove_note(root / u8p(p.from));
+    warn("Disguise failed for " + p.from + ": " + ec.message());
+  }
+  for (const Rename& p : plan.folders) {
+    notes.put(p.from, base_rel(p.to), p.note, false);
+    std::error_code ec = os::move_file(root / u8p(p.from), root / u8p(p.to), false, wait);
+    if (!ec) {
+      okDirs++;
+      continue;
+    }
+    os::remove_note(root / u8p(p.from));
+    warn("Folder disguise failed for " + p.from + ": " + ec.message());
+  }
+  notes.report();
   Tree after = collect_tree(root);
   if (after.complete && sync_manifest(after, m)) write_manifest(root, m);
   std::printf("[INFO] Disguised: %zu media files and %zu %s images as <hash>%s, %zu folders as <hash>.\n", okFiles,
               okImages, ARTIST_DIR, STEALTH_EXT, okDirs);
 }
 
-void restore(const fs::path& root, Manifest& m) {
-  Tree t = collect_tree(root);
-  bool changed = sync_manifest(t, m) || m.migrated;
+void restore(const fs::path& root, const Tree& t, Manifest& m) {
+  bool changed = m.changed;
   if (!t.complete) {
     warn("Restore skipped and manifest.json left unchanged, because the folder scan is incomplete.");
     return;
   }
   warn_missing(m);
   std::size_t okFiles = 0, okDirs = 0;
+  int wait = FILE_WAIT_MS;
   auto restore_one = [&](const std::string& key, const std::string& origName) {
     fs::path src = root / u8p(key);
     fs::path dst = src.parent_path() / u8p(origName);
@@ -495,11 +748,12 @@ void restore(const fs::path& root, Manifest& m) {
       warn("Restore skipped, target name already exists: " + join_rel(parent_rel(key), origName));
       return false;
     }
-    fs::rename(src, dst, ec);
+    ec = os::move_file(src, dst, false, wait);
     if (ec) {
       warn("Restore failed for " + key + ": " + ec.message());
       return false;
     }
+    os::remove_note(dst);
     return true;
   };
 

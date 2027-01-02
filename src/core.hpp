@@ -1,6 +1,8 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -17,6 +19,8 @@ inline constexpr const char* SUB_LOCK = "sub.lock";
 inline constexpr const char* SUB_TEXT = "subtitles.js";
 inline constexpr const char* STEALTH_EXT = ".bin";
 inline constexpr const char* ARTIST_DIR = "Artist-main";
+// Starts the message that the GUI also shows in a dialog.
+inline constexpr const char* UNKNOWN_NAMES = "Original names unknown: ";
 inline constexpr const char* WHISPER_DIR = "whisper";
 inline constexpr const char* WHISPER_TESTED = "b5907";
 inline constexpr const char* OLLAMA_SMALL_MODEL = "qwen2.5:3b";
@@ -51,6 +55,8 @@ std::string sha256_hex(std::string_view s);
 std::string sha256_file_hex(const fs::path& p);
 std::string read_bytes(const fs::path& p);
 std::string read_file(const fs::path& p);
+// How long a file that another program has open is waited for.
+inline constexpr int FILE_WAIT_MS = 3000;
 void write_atomic(const fs::path& p, const std::string& data);
 void warn(const std::string& msg);
 
@@ -85,7 +91,7 @@ struct Manifest {
   std::map<std::string, FolderEntry> folders;
   std::map<std::string, FileEntry> files;
   std::map<std::string, ArtistEntry> artistFiles;
-  bool migrated = false;
+  bool changed = false;
   std::size_t missingFiles = 0, missingFolders = 0;
 };
 
@@ -95,10 +101,12 @@ struct Tree {
   bool complete = true;
 };
 
-Tree collect_tree(const fs::path& root);
+// With `stop` set it ends at the next file and leaves no folder open. The tree is then not complete.
+Tree collect_tree(const fs::path& root, const std::atomic<bool>* stop = nullptr);
 Manifest read_manifest(const fs::path& root);
 void write_manifest(const fs::path& root, const Manifest& m);
 bool sync_manifest(const Tree& t, Manifest& m);
+bool check_names(const fs::path& root, const Tree& t, Manifest& m, const char* command, bool readOnly = false);
 std::string orig_rel(const Manifest& m, std::string_view rel, bool isDir);
 std::string orig_folder_label(const fs::path& root, const Manifest& m, std::string_view rel);
 bool parse_disguise(std::string_view list, unsigned& opts);
@@ -106,11 +114,14 @@ std::string disguise_list(unsigned opts);
 unsigned read_disguise_options(const fs::path& root);
 void write_disguise_options(const fs::path& root, unsigned opts);
 std::string server_token(const fs::path& root);
-void disguise(const fs::path& root, Manifest& m, unsigned opts);
-void restore(const fs::path& root, Manifest& m);
+void disguise(const fs::path& root, const Tree& t, Manifest& m, unsigned opts);
+void preview_disguise(const fs::path& root, const Tree& t, Manifest& m, unsigned opts);
+void restore(const fs::path& root, const Tree& t, Manifest& m);
 
 bool is_video_file(const Manifest& m, const std::string& rel);
-void generate_catalog(const fs::path& root, const Manifest& m, bool cleanUp);
+// How many videos FFmpeg works on at the same time.
+inline constexpr int SPRITE_JOBS = 2, MAX_SPRITE_JOBS = 2;
+void generate_catalog(const fs::path& root, const Manifest& m, bool cleanUp, int jobs = SPRITE_JOBS);
 void remove_sub_temp(const fs::path& thumbDir);
 bool sub_track_name(std::string_view name, std::string& hash, std::string& code);
 enum class SubSource { Fresh, Stale, Legacy, Unknown };
@@ -120,6 +131,8 @@ std::string sub_track_lang(const std::string& data);
 struct SubModel {
   std::string name, file;
   bool translates = false, supported = false, installed = false;
+  // What a download of it takes.
+  std::uint64_t bytes = 0;
 };
 struct SubStatus {
   os::HwInfo hw;
@@ -148,7 +161,7 @@ struct FixPaste {
   long long fromMs = -1, toMs = -1;
 };
 FixPaste parse_fix_paste(std::string_view text);
-std::vector<SubVideoName> sub_fixable_videos(const fs::path& root);
+std::vector<SubVideoName> sub_fixable_videos(const fs::path& root, const std::atomic<bool>* stop = nullptr);
 struct SubCues {
   enum State { Unread, Failed, NoSpeech, Ready } state = Unread;
   std::string problem, lang, pin, pinProblem;
@@ -174,6 +187,11 @@ fs::path sub_run_model(const SubStatus& s, const std::string& model, const std::
 std::string sub_problem(const SubStatus& s, const std::string& model, const std::string& translate);
 bool sub_setup_possible(const SubStatus& s, const std::string& model, const std::string& translate);
 std::string sub_setup_summary(const SubStatus& s, const std::string& model);
+struct SetupBytes {
+  std::uint64_t whisper = 0, model = 0;
+};
+SetupBytes sub_setup_bytes(const SubStatus& s, const std::string& model);
+std::string mb_text(std::uint64_t bytes);
 std::string ollama_default_model(const SubStatus& s);
 struct SubBackupInfo {
   std::string whisper, model, lang;
@@ -221,6 +239,34 @@ bool whisper_compared(WhisperCheck c);
 std::string whisper_advice();
 std::string whisper_report(const WhisperUpdate& u);
 void whisper_skip(const fs::path& root, const std::string& version);
+
+// The programs and files that LocalReel uses but does not contain.
+enum { PART_WHISPER, PART_MODEL, PART_CUDA, PART_FFMPEG, PART_OLLAMA, N_PARTS };
+struct PartInfo {
+  const char* name;
+  const char* page;
+  // The repository that `releases/latest` is asked for, or null with the reason why there is no newest version to ask for.
+  const char* repo;
+  const char* noLatest;
+};
+extern const PartInfo PART_LIST[N_PARTS];
+struct PartStatus {
+  enum State { Missing, Incomplete, Found, NotNeeded } state = Missing;
+  // `version` holds only the number, for comparing; it is empty when the program gives none.
+  std::string version, text;
+};
+std::vector<PartStatus> part_status(const fs::path& root, const SubStatus& s);
+struct LatestVersions {
+  std::string version[N_PARTS], problem[N_PARTS];
+  bool offline = false;
+};
+LatestVersions latest_versions();
+// -1, 0 or 1 like a comparison, or nothing when one of the two is not a version number.
+std::optional<int> compare_versions(std::string_view a, std::string_view b);
+std::string version_number(std::string_view text);
+std::string part_latest_text(int part, const PartStatus& have, const LatestVersions& l);
+std::string parts_advice();
+int list_parts(const fs::path& root, bool latest);
 
 int run_command(const fs::path& root, const std::vector<std::string>& args);
 int gui_main(const fs::path& root);

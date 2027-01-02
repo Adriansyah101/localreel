@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
@@ -7,6 +8,9 @@
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
 #endif
 #include <windows.h>
 
@@ -539,6 +543,22 @@ WhisperCheck compare_whisper(const WhisperVersion& local, const std::string& lat
   return c < 0 ? WhisperCheck::Newer : c > 0 ? WhisperCheck::Ahead : local.dev ? WhisperCheck::DevBuild : WhisperCheck::Current;
 }
 
+// The tag of the newest final release, or a problem. Only numbers and dots count as a version, such as v1.9.6 or 9.1.
+std::string latest_tag(const std::string& body, std::string& problem) {
+  Json j;
+  bool draft = true, pre = true;
+  if (!json_parse(body, j) || j.kind != Json::Obj || !json_flag(body, "draft", draft) || !json_flag(body, "prerelease", pre)) {
+    problem = "the answer from GitHub is not valid";
+    return {};
+  }
+  std::string tag = j.str("tag_name"), number = version_number(tag);
+  if (draft || pre || number.empty() || (tag != number && tag != "v" + number)) {
+    problem = "the newest release has no version number";
+    return {};
+  }
+  return number;
+}
+
 bool fetch_whisper_latest(int maxSec, WhisperUpdate& u) {
   u.result = WhisperCheck::Failed;
   fs::path curl = os::system_program("curl");
@@ -730,4 +750,93 @@ void whisper_skip(const fs::path& root, const std::string& version) {
   WhisperRecord r = read_whisper_record(root);
   r.skip = version;
   write_whisper_record(root, r);
+}
+
+const PartInfo PART_LIST[N_PARTS] = {
+    {"whisper.cpp", WHISPER_RELEASES_URL, "ggml-org/whisper.cpp", nullptr},
+    {"Whisper model", "https://huggingface.co/ggerganov/whisper.cpp", nullptr, "models have no version number"},
+    {"CUDA libraries", WHISPER_RELEASES_URL, nullptr, "they come with whisper.cpp"},
+    {"FFmpeg and ffprobe", "https://github.com/GyanD/codexffmpeg/releases", "GyanD/codexffmpeg", nullptr},
+    {"Ollama (optional)", "https://github.com/ollama/ollama/releases", "ollama/ollama", nullptr},
+};
+
+// The number at the start: 9.1 of "9.1-essentials_build", also behind v or n. A build date such as 2026-01-02-git is not a version.
+std::string version_number(std::string_view text) {
+  if (!text.empty() && (text[0] == 'v' || text[0] == 'n')) text.remove_prefix(1);
+  std::size_t n = std::min(text.find_first_not_of("0123456789."), text.size());
+  std::string_view v = text.substr(0, n);
+  bool ends = n == text.size() || text[n] == '-' || text[n] == '+' || text[n] == ' ';
+  if (!ends || v.size() > 32 || v.find('.') == std::string_view::npos || v.starts_with('.') || v.ends_with('.') ||
+      v.find("..") != std::string_view::npos)
+    return {};
+  return std::string(v);
+}
+
+std::optional<int> compare_versions(std::string_view a, std::string_view b) {
+  if (version_number(a) != a || version_number(b) != b || a.empty() || b.empty()) return std::nullopt;
+  while (!a.empty() || !b.empty()) {
+    unsigned long long n[2]{};
+    std::string_view* v[2] = {&a, &b};
+    for (int k = 0; k < 2; k++) {
+      std::size_t end = std::min(v[k]->find('.'), v[k]->size());
+      if (end > 9) return std::nullopt;
+      for (char c : v[k]->substr(0, end)) n[k] = n[k] * 10 + unsigned(c - '0');
+      v[k]->remove_prefix(std::min(end + 1, v[k]->size()));
+    }
+    if (n[0] != n[1]) return n[0] < n[1] ? -1 : 1;
+  }
+  return 0;
+}
+
+LatestVersions latest_versions() {
+  LatestVersions l;
+  fs::path curl = os::system_program("curl");
+  for (int i = 0; i < N_PARTS; i++) {
+    if (!PART_LIST[i].repo) continue;
+    if (curl.empty()) {
+      l.problem[i] = "curl was not found on this computer";
+      continue;
+    }
+    if (l.offline) {
+      l.problem[i] = "no connection to GitHub";
+      continue;
+    }
+    std::string body;
+    Net n = fetch(curl, std::string("https://api.github.com/repos/") + PART_LIST[i].repo + "/releases/latest", 15, {}, {}, body, l.problem[i]);
+    l.offline = n == Net::Offline;
+    if (l.offline) l.problem[i] = "no connection to GitHub";
+    if (n == Net::Limited) l.problem[i] = "GitHub refused, usually because this network asked too often; try again in an hour";
+    if (n == Net::Ok) l.version[i] = latest_tag(body, l.problem[i]);
+  }
+  return l;
+}
+
+std::string part_latest_text(int part, const PartStatus& have, const LatestVersions& l) {
+  if (!PART_LIST[part].repo) return std::string("not checked, ") + PART_LIST[part].noLatest;
+  const std::string& v = l.version[part];
+  if (v.empty()) return "not known (" + l.problem[part] + ")";
+  std::optional<int> c = compare_versions(have.version, v);
+  if (!c) return v;
+  return v + (*c < 0 ? ", newer than yours and not tested with LocalReel" : *c > 0 ? ", older than yours" : ", the same as yours");
+}
+
+std::string parts_advice() {
+  return std::string("LocalReel installs nothing from here. Setup always uses whisper.cpp ") + WHISPER_TESTED +
+         " and checks each download by SHA-256; a newer version is not tested with LocalReel.";
+}
+
+int list_parts(const fs::path& root, bool latest) {
+  std::vector<PartStatus> have = part_status(root, sub_status(root));
+  LatestVersions l;
+  if (latest) l = latest_versions();
+  bool known = true;
+  for (int i = 0; i < N_PARTS; i++) {
+    std::printf("%-18s : %s\n", PART_LIST[i].name, have[std::size_t(i)].text.c_str());
+    if (latest) std::printf("%-18s   newest: %s\n", "", part_latest_text(i, have[std::size_t(i)], l).c_str());
+    if (latest) std::printf("%-18s   %s\n", "", PART_LIST[i].page);
+    known = known && (!latest || !PART_LIST[i].repo || !l.version[i].empty());
+  }
+  if (l.offline) std::printf("[ERROR] GitHub could not be reached, so the newest versions are not known. Everything else keeps working without internet.\n");
+  std::printf("[INFO] %s\n", parts_advice().c_str());
+  return known ? 0 : 1;
 }
